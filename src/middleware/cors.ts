@@ -1,8 +1,10 @@
 import { HttpException } from "../http/exceptions/http-exception.ts";
 import { InternalServerException } from "../http/exceptions/internal-server-exception.ts";
-import type { HttpMethod } from "../http/http-method.ts";
+import { HttpMethod } from "../http/http-method.ts";
 import type { RequestContext } from "../http/request.ts";
 import type { Middleware, Next } from "./middleware.ts";
+
+const VALID_METHODS = new Set<string>(Object.values(HttpMethod));
 
 export interface CorsOptions {
   /** Origins allowed to read responses, such as `https://example.com`. `*` allows any origin. */
@@ -24,7 +26,7 @@ export interface CorsOptions {
  * including error responses. Add it as app middleware, because preflight
  * `OPTIONS` requests don't match routes.
  *
- * @throws {TypeError} When `allowCredentials` is combined with the origin `*`.
+ * @throws {TypeError} When `allowCredentials` is combined with `*` or `null`.
  */
 export function Cors({
   allowedCorsDomains,
@@ -34,39 +36,46 @@ export function Cors({
   allowCredentials,
   maxAge,
 }: CorsOptions): Middleware {
-  // The allowed origin is sent back as it is, so `*` with credentials would
-  // let any website send requests with the user's cookies and read the
-  // responses. Browsers refuse a literal `*` with credentials for this reason.
-  if (allowCredentials && allowedCorsDomains?.includes("*")) {
+  const hasWildcard = !!allowedCorsDomains?.includes("*");
+  const hasNullOrigin = !!allowedCorsDomains?.some(
+    (domain) => domain.toLowerCase() === "null",
+  );
+  // `*` and `null` (sent by sandboxed iframes on any website) must never be
+  // combined with credentials, or any site could read authenticated responses.
+  if (allowCredentials && (hasWildcard || hasNullOrigin)) {
     throw new TypeError(
-      "Cors: `allowCredentials` can't be combined with the origin `*`, " +
+      "Cors: `allowCredentials` can't be combined with the origin `*` or `null`, " +
         "because any website could then read responses with the user's " +
         "credentials. List the allowed origins instead.",
     );
   }
 
   const isAllowed = (origin: string) =>
-    !!allowedCorsDomains?.some((domain) => domain === "*" || domain === origin);
+    hasWildcard || !!allowedCorsDomains?.includes(origin);
 
   const corsHeaders = (origin: string | null): Headers => {
+    // Wildcard responses are identical for all origins, so emit literal `*`
+    // instead of reflecting `Origin` (which would reflect `Origin: null` and
+    // fragment caches).
+    if (hasWildcard) {
+      const headers = new Headers();
+      if (!origin) return headers;
+      headers.set("Access-Control-Allow-Origin", "*");
+      if (exposedCorsHeaders) {
+        headers.set(
+          "Access-Control-Expose-Headers",
+          exposedCorsHeaders.join(", "),
+        );
+      }
+      return headers;
+    }
+
     // Responses differ by origin, so caches must not share them.
     const headers = new Headers({ Vary: "Origin" });
     if (!origin || !isAllowed(origin)) return headers;
     headers.set("Access-Control-Allow-Origin", origin);
     if (allowCredentials) {
       headers.set("Access-Control-Allow-Credentials", "true");
-    }
-    if (allowedCorsHeaders) {
-      headers.set(
-        "Access-Control-Allow-Headers",
-        allowedCorsHeaders.join(", "),
-      );
-    }
-    if (allowedCorsMethods) {
-      headers.set(
-        "Access-Control-Allow-Methods",
-        allowedCorsMethods.join(", "),
-      );
     }
     if (exposedCorsHeaders) {
       headers.set(
@@ -93,6 +102,8 @@ export function Cors({
         corsHeaders(origin),
         requestedMethod,
         ctx.request.headers.get("access-control-request-headers"),
+        allowedCorsMethods,
+        allowedCorsHeaders,
         maxAge,
       );
     }
@@ -119,14 +130,23 @@ function preflight(
   headers: Headers,
   requestedMethod: string,
   requestedHeaders: string | null,
+  allowedMethods?: HttpMethod[],
+  allowedHeaders?: string[],
   maxAge?: number,
 ): Response {
   headers.append("Vary", "Access-Control-Request-Method");
   headers.append("Vary", "Access-Control-Request-Headers");
-  if (!headers.has("Access-Control-Allow-Methods")) {
-    headers.set("Access-Control-Allow-Methods", requestedMethod);
+  if (allowedMethods) {
+    headers.set("Access-Control-Allow-Methods", allowedMethods.join(", "));
+  } else {
+    const normalizedMethod = requestedMethod.trim().toUpperCase();
+    if (VALID_METHODS.has(normalizedMethod)) {
+      headers.set("Access-Control-Allow-Methods", normalizedMethod);
+    }
   }
-  if (!headers.has("Access-Control-Allow-Headers") && requestedHeaders) {
+  if (allowedHeaders) {
+    headers.set("Access-Control-Allow-Headers", allowedHeaders.join(", "));
+  } else if (requestedHeaders) {
     headers.set("Access-Control-Allow-Headers", requestedHeaders);
   }
   if (maxAge !== undefined) {
