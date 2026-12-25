@@ -86,11 +86,48 @@ function emit(
   const stream = level >= LogLevel.WARN ? "stderr" : "stdout";
 
   const now = date(new Date());
+  const safeName = sanitizeLogValue(name);
+  const safeContext = sanitizeLogValue(context);
+  const safeMessage = sanitizeMessage(message);
   sink(
     useColor(stream)
-      ? `${bold(now)} ${bold(colorize(name, level))} ${bold(context)} ${message}`
-      : `${now} ${name} ${context} ${message}`,
+      ? `${bold(now)} ${bold(colorize(safeName, level))} ${bold(safeContext)} ${safeMessage}`
+      : `${now} ${safeName} ${safeContext} ${safeMessage}`,
   );
+}
+
+/**
+ * Escapes control characters (including newlines, carriage returns, tabs and
+ * ANSI escape sequences) in an untrusted value before interpolating it into a
+ * log line, preventing log forging and terminal injection (CWE-117).
+ */
+export function sanitizeLogValue(value: string): string {
+  return escapeControls(value, false);
+}
+
+function sanitizeMessage(value: string): string {
+  return escapeControls(value, true);
+}
+
+function escapeControls(value: string, allowNewlineAndTab: boolean): string {
+  let out = "";
+  let last = 0;
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    const isLineSep = code === 0x2028 || code === 0x2029;
+    const isControl =
+      code <= 0x1f || (code >= 0x7f && code <= 0x9f) || isLineSep;
+    if (!isControl) continue;
+    if (allowNewlineAndTab && (code === 0x0a || code === 0x09)) continue;
+    out += value.slice(last, i);
+    if (code === 0x0a) out += "\\n";
+    else if (code === 0x0d) out += "\\r";
+    else if (code === 0x09) out += "\\t";
+    else if (isLineSep) out += `\\u${code.toString(16)}`;
+    else out += `\\x${code.toString(16).padStart(2, "0")}`;
+    last = i + 1;
+  }
+  return last === 0 ? value : out + value.slice(last);
 }
 
 type Streams = {
