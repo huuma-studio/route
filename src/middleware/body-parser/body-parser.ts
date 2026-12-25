@@ -32,10 +32,29 @@ export function bodyParser(
   parserOptions?: Partial<BodyParserOptions>,
 ): Middleware {
   const options = { ...defaultOptions, ...parserOptions };
+  if (!Number.isFinite(options.maxBodySize) || options.maxBodySize < 0) {
+    throw new RangeError("maxBodySize must be a finite non-negative number");
+  }
   const parsers =
     parserOptions?.parsers ?? parserOptions?.paser ?? defaultOptions.parsers;
   return async (ctx: RequestContext, next: Next) => {
     if (!ctx.request.body) {
+      return next();
+    }
+    const contentType = mediaType(ctx.request.headers.get("content-type"));
+    const parser = contentType
+      ? parsers?.find((p) => p.mimeType.toLowerCase() === contentType)
+      : undefined;
+    // Reject unsupported media types before buffering any request bytes.
+    if (contentType && typeof parser?.parse !== "function") {
+      void ctx.request.body.cancel().catch(() => {});
+      throw new UnsupportedMediaTypeException(
+        "Content type of request not supported",
+      );
+    }
+    // Without a Content-Type or keepRaw, nothing will use the body: don't
+    // buffer it into memory only to discard it.
+    if (!contentType && !options.keepRaw) {
       return next();
     }
     const contentLength = Number(ctx.request.headers.get("content-length"));
@@ -48,16 +67,7 @@ export function bodyParser(
     if (options.keepRaw) {
       ctx.rawContent = buffer;
     }
-    const contentType = mediaType(ctx.request.headers.get("content-type"));
-    if (contentType) {
-      const parser = parsers?.find((parser) => {
-        return parser.mimeType.toLowerCase() === contentType;
-      });
-      if (typeof parser?.parse !== "function") {
-        throw new UnsupportedMediaTypeException(
-          "Content type of request not supported",
-        );
-      }
+    if (contentType && parser) {
       try {
         ctx.body = parser.parse(buffer);
       } catch (e) {
@@ -89,6 +99,13 @@ export function readToMaxSize(
   stream: ReadableStream<Uint8Array>,
   maxBodySize: number,
 ): Promise<Uint8Array> {
+  if (
+    typeof maxBodySize !== "number" ||
+    Number.isNaN(maxBodySize) ||
+    maxBodySize < 0
+  ) {
+    throw new RangeError("maxBodySize must be a non-negative number");
+  }
   return readAll(stream.getReader(), maxBodySize);
 }
 
