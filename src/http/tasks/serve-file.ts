@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { BigIntStats } from "node:fs";
-import { type FileHandle, open } from "node:fs/promises";
+import { type FileHandle, open, realpath } from "node:fs/promises";
+import { isAbsolute, relative, sep } from "node:path";
 import { isProd } from "../../utils/environment.ts";
 import { NotFoundException } from "../exceptions/not-found-exception.ts";
 import { HttpStatus } from "../http-status.ts";
@@ -12,12 +13,24 @@ export type ServeFileOptions = {
   streaming?: boolean;
   /** `Cache-Control` max-age in seconds, sent in production. */
   maxAge?: number;
+  /**
+   * Directory the resolved file must stay inside. When set, files whose real
+   * path escapes `root` (for example via a symlink) are answered with 404.
+   */
+  root?: string;
+  /** Allow hidden path segments when `root` containment is checked. Default: false. */
+  dotfiles?: boolean;
 };
 
 type ByteRange = { start: number; end: number };
 
 /** Larger files get their ETag from their metadata instead of a hash. */
 const HASHED_SIZE_LIMIT = 16 * 1024 * 1024;
+
+/** Upper bound for cached ETag entries to prevent unbounded memory growth. */
+const MAX_TAG_CACHE = 10_000;
+
+const WELL_KNOWN = ".well-known";
 
 type Tag = { version: string; etag: Promise<string> };
 
@@ -52,11 +65,28 @@ async function respond(
   path: string,
   options: ServeFileOptions,
 ): Promise<Response> {
+  let targetPath = path;
   let handle: FileHandle;
   try {
-    handle = await open(path);
+    if (options.root !== undefined) {
+      const [rootReal, fileReal] = await Promise.all([
+        realpath(options.root),
+        realpath(path),
+      ]);
+      const rel = relative(rootReal, fileReal);
+      if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+        throw new NotFoundException();
+      }
+      if (!options.dotfiles && rel && rel.split(sep).some(isHiddenSegment)) {
+        throw new NotFoundException();
+      }
+      targetPath = fileReal;
+    }
+    handle = await open(targetPath);
   } catch (e) {
+    if (e instanceof NotFoundException) throw e;
     if (isNodeError(e, "ENOENT") || isNodeError(e, "ENOTDIR")) {
+      tags.delete(targetPath);
       throw new NotFoundException();
     }
     throw e;
@@ -68,9 +98,10 @@ async function respond(
     if (!stats.isFile()) throw new NotFoundException();
     const size = Number(stats.size);
 
-    const etag = await entityTag(handle, path, stats);
+    const etag = await entityTag(handle, targetPath, stats);
     const headers = new Headers({
       "Content-Type": options.contentType,
+      "X-Content-Type-Options": "nosniff",
       ETag: etag,
       "Last-Modified": stats.mtime.toUTCString(),
       "Accept-Ranges": "bytes",
@@ -129,12 +160,20 @@ async function entityTag(
   stats: BigIntStats,
 ): Promise<string> {
   const version = versionOf(stats);
-  if (stats.size > HASHED_SIZE_LIMIT) return `"${version}"`;
+  // Hash metadata so raw filesystem details (device ID, inode, ctime) are not
+  // exposed in ETag headers.
+  if (stats.size > HASHED_SIZE_LIMIT) {
+    return `"${createHash("sha256").update(version).digest("base64url")}"`;
+  }
 
   const cached = tags.get(path);
   if (cached?.version === version) return cached.etag;
   // Concurrent requests for a new version share one hash.
   const etag = hash(handle, Number(stats.size), version);
+  if (tags.size >= MAX_TAG_CACHE && !tags.has(path)) {
+    const oldest = tags.keys().next().value;
+    if (oldest !== undefined) tags.delete(oldest);
+  }
   tags.set(path, { version, etag });
   try {
     return await etag;
@@ -149,7 +188,7 @@ async function hash(
   size: number,
   version: string,
 ): Promise<string> {
-  const digest = createHash("sha1");
+  const digest = createHash("sha256");
   const buffer = new Uint8Array(Math.min(size, 64 * 1024));
   let offset = 0;
   while (offset < size) {
@@ -280,4 +319,10 @@ function byteRange(
 // HTTP dates have a precision of seconds.
 function seconds(date: Date): number {
   return Math.floor(date.getTime() / 1000) * 1000;
+}
+
+function isHiddenSegment(name: string): boolean {
+  return (
+    name.startsWith(".") && name !== "." && name !== ".." && name !== WELL_KNOWN
+  );
 }

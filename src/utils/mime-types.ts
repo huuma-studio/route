@@ -65,7 +65,7 @@ export const mimeTypes: MimeType[] = [
   },
   {
     type: "text/html",
-    fileExtensions: ["html", "html"],
+    fileExtensions: ["htm", "html"],
   },
   {
     type: "image/vnd.microsoft.icon",
@@ -113,7 +113,7 @@ export const mimeTypes: MimeType[] = [
   },
   {
     type: "application/vnd.oasis.opendocument.text",
-    fileExtensions: ["ogt"],
+    fileExtensions: ["odt"],
   },
   {
     type: "audio/ogg",
@@ -181,7 +181,7 @@ export const mimeTypes: MimeType[] = [
   },
   {
     type: "video/mp2t",
-    fileExtensions: ["video/mp2t"],
+    fileExtensions: ["ts"],
   },
   {
     type: "font/ttf",
@@ -250,7 +250,8 @@ export const mimeTypes: MimeType[] = [
 ];
 
 export function mimeTypeByExtension(extension: string): MimeType | undefined {
+  const normalized = extension.toLowerCase();
   return mimeTypes.find((mimeType) => {
-    return mimeType.fileExtensions.includes(extension);
+    return mimeType.fileExtensions.includes(normalized);
   });
 }
