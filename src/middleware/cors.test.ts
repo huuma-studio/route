@@ -53,19 +53,41 @@ describe("Cors", () => {
     expect(response.headers.get("vary")).toBe("Origin");
   });
 
-  it("allows any origin with *", async () => {
+  it("sends literal * instead of reflecting the origin when * is configured", async () => {
     const response = await corsApp({ allowedCorsDomains: ["*"] })(
       get("/", "https://any.example"),
     );
-    expect(response.headers.get("access-control-allow-origin")).toBe(
-      "https://any.example",
+    expect(response.headers.get("access-control-allow-origin")).toBe("*");
+    expect(response.headers.get("vary")).toBeNull();
+
+    // `Origin: null` is never reflected back verbatim.
+    const nullResponse = await corsApp({ allowedCorsDomains: ["*"] })(
+      get("/", "null"),
     );
+    expect(nullResponse.headers.get("access-control-allow-origin")).toBe("*");
   });
 
-  it("rejects credentials with *", () => {
+  it("rejects credentials with * or null", () => {
     expect(() =>
       Cors({ allowedCorsDomains: [ORIGIN, "*"], allowCredentials: true }),
     ).toThrow(TypeError);
+    expect(() =>
+      Cors({ allowedCorsDomains: ["null"], allowCredentials: true }),
+    ).toThrow(TypeError);
+    expect(() =>
+      Cors({ allowedCorsDomains: ["NULL"], allowCredentials: true }),
+    ).toThrow(TypeError);
+  });
+
+  it("only includes Allow-Methods and Allow-Headers on preflight responses", async () => {
+    const response = await corsApp({
+      allowedCorsDomains: [ORIGIN],
+      allowedCorsMethods: [HttpMethod.GET, HttpMethod.POST],
+      allowedCorsHeaders: ["Content-Type"],
+    })(get("/"));
+    expect(response.headers.get("access-control-allow-origin")).toBe(ORIGIN);
+    expect(response.headers.has("access-control-allow-methods")).toBe(false);
+    expect(response.headers.has("access-control-allow-headers")).toBe(false);
   });
 
   it("adds credentials and exposed headers", async () => {
@@ -193,6 +215,20 @@ describe("Cors", () => {
       expect(response.headers.get("access-control-allow-headers")).toBe(
         "Content-Type",
       );
+    });
+
+    it("does not echo unknown methods on preflight when allowedCorsMethods is unset", async () => {
+      const response = await corsApp({ allowedCorsDomains: [ORIGIN] })(
+        new Request("http://localhost/", {
+          method: "OPTIONS",
+          headers: {
+            origin: ORIGIN,
+            "access-control-request-method": "CUSTOM_EVIL",
+          },
+        }),
+      );
+      expect(response.status).toBe(204);
+      expect(response.headers.has("access-control-allow-methods")).toBe(false);
     });
 
     it("passes preflights from other origins on", async () => {
