@@ -4,6 +4,7 @@ import { EntityTooLargeException } from "../../http/exceptions/entity-too-large-
 import { UnsupportedMediaTypeException } from "../../http/exceptions/unsupported-media-type-exception.ts";
 import type { RequestContext } from "../../http/request.ts";
 import { bodyParser } from "./body-parser.ts";
+import { createJSONParser } from "./json-parser.ts";
 
 const requestOptions = {
   method: "POST",
@@ -205,5 +206,103 @@ describe("Body Parser keepRaw:", () => {
     await bodyParser({ keepRaw: false })(ctx, next);
     expect(ctx.rawContent).toBeUndefined();
     expect(ctx.body).toBe("a");
+  });
+});
+
+describe("Body Parser security hardening:", () => {
+  it("rejects invalid maxBodySize options", () => {
+    expect(() => bodyParser({ maxBodySize: Number.NaN })).toThrow(RangeError);
+    expect(() => bodyParser({ maxBodySize: -1 })).toThrow(RangeError);
+    expect(() => bodyParser({ maxBodySize: Number.POSITIVE_INFINITY })).toThrow(
+      RangeError,
+    );
+  });
+
+  it("rejects unsupported Content-Type before reading the body stream", async () => {
+    let pulled = false;
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      pull() {
+        pulled = true;
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const request = new Request("https://huuma.studio", {
+      method: "POST",
+      headers: { "content-type": "text/plain" },
+      body,
+      duplex: "half",
+    } as RequestInit);
+
+    await expect(
+      bodyParser()({ request } as RequestContext, next) as Promise<Response>,
+    ).rejects.toThrow(UnsupportedMediaTypeException);
+    await Promise.resolve();
+    expect(pulled).toBe(false);
+    expect(cancelled).toBe(true);
+  });
+
+  it("does not buffer the body when Content-Type is missing and keepRaw is false", async () => {
+    let pulled = false;
+    const body = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          pulled = true;
+          controller.close();
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const request = new Request("https://huuma.studio", {
+      method: "POST",
+      body,
+      duplex: "half",
+    } as RequestInit);
+
+    const ctx = { request } as RequestContext;
+    await bodyParser()(ctx, next);
+    expect(pulled).toBe(false);
+    expect(request.bodyUsed).toBe(false);
+    expect(ctx.body).toBeUndefined();
+  });
+
+  it("strips __proto__ and constructor.prototype keys from JSON bodies by default", async () => {
+    const ctx = contextOf(
+      '{"__proto__":{"polluted":true},"constructor":{"prototype":{"admin":true}},"nested":{"__proto__":{"x":1},"ok":1},"constructorName":"ok"}',
+    );
+    await bodyParser()(ctx, next);
+    const parsed = ctx.body as Record<string, unknown>;
+    expect(Object.hasOwn(parsed, "__proto__")).toBe(false);
+    expect(Object.hasOwn(parsed, "constructor")).toBe(false);
+    expect(parsed.constructorName).toBe("ok");
+    const nested = parsed.nested as Record<string, unknown>;
+    expect(Object.hasOwn(nested, "__proto__")).toBe(false);
+    expect(nested.ok).toBe(1);
+  });
+
+  it("rejects __proto__ when protoAction is 'error'", async () => {
+    const ctx = contextOf('{"__proto__":{"polluted":true}}');
+    await expect(
+      bodyParser({ parsers: [createJSONParser({ protoAction: "error" })] })(
+        ctx,
+        next,
+      ) as Promise<Response>,
+    ).rejects.toThrow(BadRequestException);
+  });
+
+  it("rejects invalid UTF-8 byte sequences with BadRequestException", async () => {
+    const invalidUtf8 = new Uint8Array([0x22, 0xff, 0xfe, 0x22]);
+    const ctx = {
+      request: new Request("https://huuma.studio", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: invalidUtf8,
+      }),
+    } as RequestContext;
+    await expect(bodyParser()(ctx, next) as Promise<Response>).rejects.toThrow(
+      BadRequestException,
+    );
   });
 });
