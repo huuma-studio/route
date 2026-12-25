@@ -7,9 +7,14 @@ export function redirectToWithoutSlash(
 ): Promise<Response> | Response {
   const url = new URL(ctx.request.url);
   if (url.pathname.at(-1) === "/" && url.pathname !== "/") {
-    // Strip the slash from the path only, so the query and fragment stay.
-    url.pathname = url.pathname.replace(/\/+$/, "") || "/";
-    return Response.redirect(url.href);
+    // Strip repeated leading and trailing slashes so the relative Location
+    // neither echoes an untrusted Host nor becomes protocol-relative (`//host`).
+    const pathname =
+      url.pathname.replace(/^\/+/, "/").replace(/\/+$/, "") || "/";
+    return new Response(null, {
+      status: 302,
+      headers: { Location: `${pathname}${url.search}` },
+    });
   }
   return next();
 }

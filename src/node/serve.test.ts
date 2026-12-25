@@ -372,6 +372,38 @@ describe("serve request and response handling", () => {
     assert.equal(await statusLine(base, "/created"), "HTTP/1.1 201 Made");
   });
 
+  it("answers 400 when Host is not in allowedHosts", async () => {
+    const base = await start(echoUrl, { allowedHosts: ["app.example"] });
+    const { hostname, port } = new URL(base);
+    const status = await new Promise<number>((resolve, reject) => {
+      const req = httpRequest(
+        { hostname, port, path: "/page", headers: { Host: "evil.example" } },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+        },
+      );
+      req.once("error", reject);
+      req.end();
+    });
+    assert.equal(status, 400);
+    assert.equal(
+      await rawGet(base, "/page", { Host: "app.example" }),
+      "app.example /page",
+    );
+  });
+
+  it("rejects invalid timeout or header size options", async () => {
+    await assert.rejects(
+      serve(new App(), { port: 0, hostname: "127.0.0.1", headersTimeout: -1 }),
+      RangeError,
+    );
+    await assert.rejects(
+      serve(new App(), { port: 0, hostname: "127.0.0.1", maxHeaderSize: 0 }),
+      RangeError,
+    );
+  });
+
   it("answers a malformed request target with 400", async () => {
     const base = await start(echoUrl);
     assert.match(await statusLine(base, "foo"), /^HTTP\/1\.1 400 /);
@@ -424,7 +456,11 @@ describe("toRequest", () => {
   });
 
   it("takes the scheme from X-Forwarded-Proto with trustProxy", () => {
-    const url = (proto: string, trustProxy = true, encrypted = false) =>
+    const url = (
+      proto: string,
+      trustProxy: boolean | number = true,
+      encrypted = false,
+    ) =>
       toRequest(
         nodeRequest({
           url: "/a",
@@ -437,9 +473,71 @@ describe("toRequest", () => {
     assert.equal(url("https"), "https://example.com/a");
     assert.equal(url("HTTPS, http"), "https://example.com/a");
     assert.equal(url("http", true, true), "http://example.com/a");
+    // Hop count reads from the right, ignoring client-prepended values.
+    assert.equal(url("https, http", 1), "http://example.com/a");
+    assert.equal(url("http, https", 1), "https://example.com/a");
+    assert.equal(url("http, https, http", 2), "https://example.com/a");
+    assert.equal(url("https", 0), "http://example.com/a");
     // Unknown values and untrusted headers fall back to the socket.
     assert.equal(url("javascript"), "http://example.com/a");
     assert.equal(url("https", false), "http://example.com/a");
+    assert.throws(
+      () => toRequest(nodeRequest({ url: "/a" }), signal, { trustProxy: -1 }),
+      RangeError,
+    );
+  });
+
+  it("rejects mismatched :authority and Host headers", () => {
+    assert.throws(
+      () =>
+        toRequest(
+          nodeRequest({
+            url: "/a",
+            headers: {
+              ":authority": "example.com",
+              host: "attacker.example",
+            },
+          }),
+          signal,
+        ),
+      TypeError,
+    );
+    // Case-insensitive match is accepted.
+    assert.equal(
+      toRequest(
+        nodeRequest({
+          url: "/a",
+          headers: { ":authority": "Example.COM", host: "example.com" },
+        }),
+        signal,
+      ).url,
+      "http://example.com/a",
+    );
+  });
+
+  it("enforces allowedHosts when configured", () => {
+    const allowedHosts = ["example.com", "api.example.com:8443"];
+    assert.equal(
+      toRequest(
+        nodeRequest({ url: "/a", headers: { Host: "EXAMPLE.COM" } }),
+        signal,
+        { allowedHosts },
+      ).url,
+      "http://example.com/a",
+    );
+    assert.throws(
+      () =>
+        toRequest(
+          nodeRequest({ url: "/a", headers: { Host: "evil.example" } }),
+          signal,
+          { allowedHosts },
+        ),
+      TypeError,
+    );
+    assert.throws(
+      () => toRequest(nodeRequest({ url: "/a" }), signal, { allowedHosts }),
+      TypeError,
+    );
   });
 
   it("takes the host from HTTP/2's :authority and skips pseudo-headers", () => {
@@ -475,11 +573,27 @@ describe("toRequest", () => {
     const url = (target: string) =>
       toRequest(nodeRequest({ url: target, headers }), signal).url;
     assert.equal(url("*"), "http://example.com/*");
+    // Absolute-form targets keep only path and query; scheme and host stay
+    // bound to the connection and validated Host header.
     assert.equal(
       url("https://other.example/a?b=1"),
-      "https://other.example/a?b=1",
+      "http://example.com/a?b=1",
     );
     assert.equal(url("//foo/bar"), "http://example.com//foo/bar");
+  });
+
+  it("rejects credentials in an absolute-form target", () => {
+    assert.throws(
+      () =>
+        toRequest(
+          nodeRequest({
+            url: "http://user:pass@example.com/a",
+            headers: { Host: "example.com" },
+          }),
+          signal,
+        ),
+      TypeError,
+    );
   });
 
   it("throws a TypeError for a malformed target", () => {

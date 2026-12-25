@@ -35,16 +35,36 @@ export type ServeOptions = {
    * period. Must be an integer between 0 and 2_147_483_647.
    */
   shutdownTimeout?: number;
+  /** Maximum time in milliseconds to receive the complete HTTP headers. */
+  headersTimeout?: number;
+  /** Maximum time in milliseconds to receive the entire request. */
+  requestTimeout?: number;
+  /** Idle keep-alive timeout in milliseconds before closing a socket. */
+  keepAliveTimeout?: number;
+  /** Maximum length of request headers in bytes. */
+  maxHeaderSize?: number;
 } & ToRequestOptions;
 
 export type ToRequestOptions = {
   /**
    * Takes the scheme from the `X-Forwarded-Proto` header, which a reverse
    * proxy or load balancer that terminates TLS sets, so `request.url` (and
-   * redirects built from it) keep `https`. Enable it only behind such a
-   * proxy: clients can send the header too. Defaults to `false`.
+   * redirects built from it) keep `https`.
+   *
+   * - `false` (default): ignore `X-Forwarded-Proto`.
+   * - `true`: read the leftmost value (safe only when the edge proxy strips or
+   *   overwrites client-supplied `X-Forwarded-Proto` headers).
+   * - positive integer `n`: trust `n` proxy hops from the right (safe when
+   *   proxies append to `X-Forwarded-Proto`).
    */
-  trustProxy?: boolean;
+  trustProxy?: boolean | number;
+  /**
+   * Allowed `Host` / `:authority` values (case-insensitive), such as
+   * `["example.com", "example.com:8000"]`. When set, requests with missing or
+   * unlisted hosts are rejected with a `TypeError` (answered as `400 Bad
+   * Request` by `serve`).
+   */
+  allowedHosts?: string[];
 };
 
 /** How a server shut down. */
@@ -123,10 +143,29 @@ export function serve(
       ),
     );
   }
+  const validationError = validateServerOptions(options);
+  if (validationError) return Promise.reject(validationError);
 
-  const server = createServer((req, res) => {
-    void respond(handler, req, res, { trustProxy: options?.trustProxy });
-  });
+  const server = createServer(
+    options?.maxHeaderSize !== undefined
+      ? { maxHeaderSize: options.maxHeaderSize }
+      : {},
+    (req, res) => {
+      void respond(handler, req, res, {
+        trustProxy: options?.trustProxy,
+        allowedHosts: options?.allowedHosts,
+      });
+    },
+  );
+  if (options?.headersTimeout !== undefined) {
+    server.headersTimeout = options.headersTimeout;
+  }
+  if (options?.requestTimeout !== undefined) {
+    server.requestTimeout = options.requestTimeout;
+  }
+  if (options?.keepAliveTimeout !== undefined) {
+    server.keepAliveTimeout = options.keepAliveTimeout;
+  }
 
   // Open connections, to tell at the deadline whether any are left to close.
   const sockets = new Set<Socket>();
@@ -242,18 +281,20 @@ async function respond(
  * Converts a Node request into a web `Request` with a streamed body, for
  * serving a fetch handler from your own Node server or middleware.
  *
- * The URL's host is the `Host` header, or HTTP/2's `:authority`, as long as
- * it can't change the path; otherwise it is `localhost`. The scheme is
- * `https` for requests over TLS. A path that starts with `//` stays a path,
- * the target `*` (`OPTIONS *`) becomes the path `/*`, and an absolute-form
- * target (`http://host/path`) is used as it is.
+ * The URL's host is HTTP/2's `:authority` or the `Host` header, as long as it
+ * can't change the path; otherwise it is `localhost` (or rejected when
+ * `allowedHosts` is set). The scheme is `https` for requests over TLS, or from
+ * `X-Forwarded-Proto` when `trustProxy` is enabled. A path that starts with
+ * `//` stays a path, the target `*` (`OPTIONS *`) becomes the path `/*`, and
+ * an absolute-form target (`http://host/path`) keeps only its path and query
+ * so it can't override the connection's scheme or host.
  *
  * `signal` becomes the request's signal; abort it when the client goes away.
- * With `trustProxy`, the scheme comes from `X-Forwarded-Proto`.
  *
  * @throws {TypeError} For a request target that is neither a path, an
- * absolute `http:`/`https:` URL nor `*`, and, on Node.js, for a method a web
- * `Request` doesn't allow (`CONNECT`, `TRACE`). Answer those with
+ * absolute `http:`/`https:` URL nor `*`, for mismatched `:authority`/`Host`
+ * headers, for a host not in `allowedHosts`, and, on Node.js, for a method a
+ * web `Request` doesn't allow (`CONNECT`, `TRACE`). Answer those with
  * `400 Bad Request`.
  */
 export function toRequest(
@@ -261,6 +302,8 @@ export function toRequest(
   signal: AbortSignal,
   options?: ToRequestOptions,
 ): Request {
+  validateTrustProxy(options?.trustProxy);
+
   const headers = new Headers();
   for (let i = 0; i < req.rawHeaders.length; i += 2) {
     const name = req.rawHeaders[i];
@@ -268,16 +311,36 @@ export function toRequest(
     if (!name.startsWith(":")) headers.append(name, req.rawHeaders[i + 1]);
   }
 
-  // HTTP/2 sends the host as the `:authority` pseudo-header instead of a
-  // Host header.
-  const host =
-    [req.headers.host, req.headers[":authority"]].find(
-      (value): value is string =>
-        typeof value === "string" && VALID_HOST.test(value),
-    ) ?? "localhost";
+  // Prefer HTTP/2 `:authority` over `Host`, and reject mismatched pairs
+  // (RFC 9113, 8.3.1).
+  const authority = req.headers[":authority"];
+  const hostHeader = req.headers.host;
+  if (
+    typeof authority === "string" &&
+    typeof hostHeader === "string" &&
+    authority.toLowerCase() !== hostHeader.toLowerCase()
+  ) {
+    throw new TypeError("Mismatched :authority and Host headers");
+  }
+  const rawHost = [authority, hostHeader].find(
+    (value): value is string =>
+      typeof value === "string" && VALID_HOST.test(value),
+  );
+  if (options?.allowedHosts !== undefined) {
+    const allowed = options.allowedHosts.some(
+      (entry) =>
+        rawHost !== undefined && entry.toLowerCase() === rawHost.toLowerCase(),
+    );
+    if (!allowed) {
+      throw new TypeError(`Host not allowed: ${JSON.stringify(rawHost ?? "")}`);
+    }
+  }
+  const host = rawHost ?? "localhost";
   // The scheme matters for redirects an app builds from `request.url`.
   const scheme =
-    (options?.trustProxy ? forwardedProto(req) : undefined) ??
+    (options?.trustProxy
+      ? forwardedProto(req, options.trustProxy)
+      : undefined) ??
     ((req.socket as { encrypted?: boolean } | undefined)?.encrypted
       ? "https"
       : "http");
@@ -293,7 +356,13 @@ export function toRequest(
   } else if (target.startsWith("/")) {
     url = `${scheme}://${host}${target}`;
   } else if (ABSOLUTE_FORM.test(target)) {
-    url = target;
+    // Only take the path and query so an absolute-form target can't spoof the
+    // scheme (bypassing `trustProxy: false`) or inject an untrusted host.
+    const parsed = new URL(target);
+    if (parsed.username || parsed.password) {
+      throw new TypeError("Credentials are not allowed in request target");
+    }
+    url = `${scheme}://${host}${parsed.pathname}${parsed.search}`;
   } else {
     throw new TypeError(`Invalid request target: ${JSON.stringify(target)}`);
   }
@@ -369,14 +438,63 @@ export async function writeResponse(
   }
 }
 
-// The first proxy's value, as in `https, http` after a chain of proxies.
-function forwardedProto(req: NodeRequest): "http" | "https" | undefined {
+function forwardedProto(
+  req: NodeRequest,
+  trustProxy: true | number,
+): "http" | "https" | undefined {
   const header = req.headers["x-forwarded-proto"];
-  const value = (Array.isArray(header) ? header[0] : header)
-    ?.split(",")[0]
-    .trim()
-    .toLowerCase();
+  const raw = Array.isArray(header) ? header.join(",") : header;
+  if (!raw) return undefined;
+  const values = raw
+    .split(",")
+    .map((part) => part.trim().toLowerCase())
+    .filter(Boolean);
+  if (!values.length) return undefined;
+  // `true` reads the leftmost value (assuming the edge proxy strips client
+  // headers); a hop count `n` reads the n-th proxy from the right.
+  const value =
+    trustProxy === true
+      ? values[0]
+      : values[Math.max(0, values.length - trustProxy)];
   return value === "http" || value === "https" ? value : undefined;
+}
+
+function validateTrustProxy(trustProxy: boolean | number | undefined): void {
+  if (
+    typeof trustProxy === "number" &&
+    (!Number.isInteger(trustProxy) || trustProxy < 0)
+  ) {
+    throw new RangeError(
+      "trustProxy must be a boolean or a non-negative integer",
+    );
+  }
+}
+
+function validateServerOptions(
+  options: ServeOptions | undefined,
+): RangeError | undefined {
+  try {
+    validateTrustProxy(options?.trustProxy);
+  } catch (e) {
+    return e as RangeError;
+  }
+  for (const name of [
+    "headersTimeout",
+    "requestTimeout",
+    "keepAliveTimeout",
+  ] as const) {
+    const value = options?.[name];
+    if (value !== undefined && (!Number.isInteger(value) || value < 0)) {
+      return new RangeError(`${name} must be a non-negative integer`);
+    }
+  }
+  if (
+    options?.maxHeaderSize !== undefined &&
+    (!Number.isInteger(options.maxHeaderSize) || options.maxHeaderSize <= 0)
+  ) {
+    return new RangeError("maxHeaderSize must be a positive integer");
+  }
+  return undefined;
 }
 
 function isHttp2(res: NodeResponse): res is Http2ServerResponse {
