@@ -1,4 +1,5 @@
 import { readdir, realpath, stat } from "node:fs/promises";
+import { isAbsolute, relative, sep } from "node:path";
 import type { App } from "../../app.ts";
 import { extension } from "../../utils/file.ts";
 import { debug, warn as log } from "../../utils/logger.ts";
@@ -30,6 +31,13 @@ export async function loadStaticFiles(
   options?: StaticFilesOptions,
 ): Promise<App> {
   const directory = options?.directory ?? DEFAULT_DIRECTORY;
+  if (options?.path && hasPathTraversal(options.path)) {
+    log(
+      "HTTP CONTEXT",
+      `Skipped '${filePath(directory, options.path)}', path escapes root`,
+    );
+    return app;
+  }
   // `path` is part of the URL, so it follows the same policy as the names
   // found while loading.
   if (!options?.dotfiles && options?.path?.split("/").some(isHidden)) {
@@ -39,13 +47,24 @@ export async function loadStaticFiles(
     );
     return app;
   }
-  await loadDirectory(app, { ...options, directory }, []);
+  let rootReal: string;
+  try {
+    rootReal = await realpath(directory);
+  } catch {
+    log(
+      "HTTP CONTEXT",
+      `No routes from the '${filePath(directory, options?.path)}' directory loaded!`,
+    );
+    return app;
+  }
+  await loadDirectory(app, { ...options, directory }, rootReal, []);
   return app;
 }
 
 async function loadDirectory(
   app: App,
   options: StaticFilesOptions & { directory: string },
+  rootReal: string,
   ancestors: string[],
 ): Promise<void> {
   const { directory } = options;
@@ -53,14 +72,25 @@ async function loadDirectory(
   let files;
   let real: string;
   try {
-    // A symlink can point back to a directory that contains it.
+    // A symlink can point outside the static root or back to an ancestor.
     real = await realpath(current);
+    if (!isWithinRoot(rootReal, real)) {
+      log(
+        "HTTP CONTEXT",
+        `Skipped '${current}', resolves outside the static root`,
+      );
+      return;
+    }
+    if (!options.dotfiles && isHiddenTarget(rootReal, real)) {
+      debug("HTTP CONTEXT", `Skipped '${current}', resolves to a hidden path`);
+      return;
+    }
     if (ancestors.includes(real)) {
       log("HTTP CONTEXT", `Skipped '${current}', a directory loop`);
       return;
     }
     files = await readdir(current, { withFileTypes: true });
-  } catch (_err: unknown) {
+  } catch {
     log("HTTP CONTEXT", `No routes from the '${current}' directory loaded!`);
     return;
   }
@@ -75,18 +105,41 @@ async function loadDirectory(
       continue;
     }
     try {
+      const target = filePath(directory, path);
+      // Symlinks must resolve inside the static root and obey the dotfile policy.
+      if (file.isSymbolicLink()) {
+        const entryReal = await realpath(target);
+        if (!isWithinRoot(rootReal, entryReal)) {
+          log(
+            "HTTP CONTEXT",
+            `Skipped '${target}', resolves outside the static root`,
+          );
+          continue;
+        }
+        if (!options.dotfiles && isHiddenTarget(rootReal, entryReal)) {
+          debug(
+            "HTTP CONTEXT",
+            `Skipped '${target}', resolves to a hidden path`,
+          );
+          continue;
+        }
+      }
       // Follow symlinks to tell files and directories apart.
       const isDirectory = file.isSymbolicLink()
-        ? (await stat(filePath(directory, path))).isDirectory()
+        ? (await stat(target)).isDirectory()
         : file.isDirectory();
       if (isDirectory) {
-        await loadDirectory(app, { ...options, path }, [...ancestors, real]);
+        await loadDirectory(app, { ...options, path }, rootReal, [
+          ...ancestors,
+          real,
+        ]);
       } else {
         registerStaticFiles(app, {
           enableResponseStreaming: options.enableResponseStreaming,
           directory,
           path,
           maxAge: options.maxAge,
+          dotfiles: options.dotfiles,
         });
       }
     } catch (err: unknown) {
@@ -106,19 +159,28 @@ interface RegisterStaticFileOptions {
   directory: string;
   path: string;
   maxAge?: number;
+  dotfiles?: boolean;
 }
 
 export function registerStaticFiles(
   app: App,
   options: RegisterStaticFileOptions,
 ): App {
+  if (hasPathTraversal(options.path)) {
+    throw new RangeError(
+      `Static file path '${options.path}' must stay within '${options.directory}'`,
+    );
+  }
   const file = filePath(options.directory, options.path);
   const handler = (ctx: RequestContext) =>
     serveFile(ctx.request, file, {
       contentType:
-        mimeTypeByExtension(extension(options.path))?.type || "text/plain",
+        mimeTypeByExtension(extension(options.path))?.type ||
+        "application/octet-stream",
       streaming: options.enableResponseStreaming,
       maxAge: options.maxAge,
+      root: options.directory,
+      dotfiles: options.dotfiles,
     });
   const route = routePath(options.path);
   app.get(route, handler);
@@ -145,6 +207,27 @@ export function routePath(path: string): string {
 function isHidden(name: string): boolean {
   return (
     name.startsWith(".") && name !== "." && name !== ".." && name !== WELL_KNOWN
+  );
+}
+
+function isWithinRoot(rootReal: string, targetReal: string): boolean {
+  const rel = relative(rootReal, targetReal);
+  return (
+    rel === "" ||
+    (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
+  );
+}
+
+function isHiddenTarget(rootReal: string, targetReal: string): boolean {
+  const rel = relative(rootReal, targetReal);
+  return Boolean(rel) && rel.split(sep).some(isHidden);
+}
+
+function hasPathTraversal(path: string): boolean {
+  return (
+    path.startsWith("/") ||
+    path.startsWith("\\") ||
+    path.split(/[\\/]/).includes("..")
   );
 }
 
