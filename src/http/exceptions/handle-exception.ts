@@ -1,5 +1,6 @@
 import { HttpException } from "./http-exception.ts";
 import { HttpStatus } from "../http-status.ts";
+import { isProd } from "../../utils/environment.ts";
 import { debug, error as logError } from "../../utils/logger.ts";
 
 interface ExceptionBody {
@@ -13,14 +14,28 @@ export function handleException(error: unknown): Response {
     status: HttpStatus.INTERNAL_ERROR,
     message: "Internal Server Error",
   };
-  let headers: Headers | undefined;
+  const headers = new Headers();
   if (error instanceof HttpException) {
-    body = {
-      message: error.message,
-      status: error.status,
-      error: error.error,
-    };
-    headers = error.headers;
+    // Copy exception headers so shared exception instances are never mutated.
+    error.headers.forEach((value, name) => headers.append(name, value));
+    if (error.status >= HttpStatus.INTERNAL_ERROR && isProd()) {
+      body = {
+        status: error.status,
+        message: "Internal Server Error",
+      };
+    } else {
+      body = {
+        message: error.message,
+        status: error.status,
+        error: error.error,
+      };
+    }
+  }
+  if (!headers.has("x-content-type-options")) {
+    headers.set("X-Content-Type-Options", "nosniff");
+  }
+  if (!headers.has("cache-control")) {
+    headers.set("Cache-Control", "no-store");
   }
   logException(error, body.status);
 
