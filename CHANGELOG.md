@@ -2,6 +2,30 @@
 
 All notable changes to `@huuma/route` are listed here, starting with 0.3.2. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.3] - 2026-12-27
+
+### Breaking
+
+- `loadStaticFiles` and `serveFile` skip symlinks whose resolved targets escape the static root or violate the `dotfiles` policy, and `registerStaticFiles` throws a `RangeError` for paths containing `..` or leading slashes. Unknown file extensions fall back to `application/octet-stream` instead of `text/plain`. ([#35](https://github.com/huuma-studio/route/pull/35))
+- `toRequest()` in `@huuma/route/node` keeps only the path and query of absolute-form request targets instead of letting them override the scheme or host, and rejects mismatched HTTP/2 `:authority` and `Host` headers with a `TypeError` (400 in `serve()`). ([#34](https://github.com/huuma-studio/route/pull/34))
+- `redirectToWithoutSlash` responds with a relative `Location` header (with repeated leading slashes collapsed) instead of an absolute URL echoing the request origin. ([#34](https://github.com/huuma-studio/route/pull/34))
+- `Cors()` throws a `TypeError` when `allowCredentials: true` is combined with `"null"`, emits literal `Access-Control-Allow-Origin: *` unconditionally when `"*"` is configured (instead of reflecting `Origin`), and sends `Access-Control-Allow-Methods` and `Access-Control-Allow-Headers` on preflight responses only. ([#37](https://github.com/huuma-studio/route/pull/37))
+- `handleException()` redacts `5xx` `HttpException` messages and error details to `"Internal Server Error"` when `isProd()` is true while still logging the full error server-side. ([#39](https://github.com/huuma-studio/route/pull/39))
+
+### Added
+
+- Runtime-neutral `allowedHosts(hosts)` middleware (`@huuma/route/middleware/allowed-hosts`) for validating request hosts across Deno, Bun, Node.js and Cloudflare Workers. ([#40](https://github.com/huuma-studio/route/pull/40))
+- `allowedHosts`, numeric `trustProxy` hop count, and Node server limit options (`headersTimeout`, `requestTimeout`, `keepAliveTimeout`, `connectionsCheckingInterval`, `maxHeaderSize`) on `@huuma/route/node`. ([#34](https://github.com/huuma-studio/route/pull/34))
+- `createJSONParser({ protoAction })` in `@huuma/route/middleware/body-parser/json-parser` for configurable prototype-pollution handling (`"remove"` by default, `"error"` or `"ignore"`). ([#36](https://github.com/huuma-studio/route/pull/36))
+- `sanitizeLogValue()` in `@huuma/route/utils/logger` for escaping control characters and newlines before log interpolation. ([#38](https://github.com/huuma-studio/route/pull/38))
+
+### Fixed
+
+- `bodyParser()` checks `Content-Length` and `Content-Type` before buffering request bodies, validates `maxBodySize`, strips `__proto__` and `constructor.prototype` keys in `JSONParser` by default, and rejects invalid UTF-8 sequences with 400. ([#36](https://github.com/huuma-studio/route/pull/36))
+- Static file serving sets `X-Content-Type-Options: nosniff`, hashes content and large-file metadata ETags with SHA-256 (avoiding raw device/inode disclosure), bounds the ETag cache, and makes `mimeTypeByExtension()` case-insensitive while fixing `.htm`, `.odt` and `.ts` entries. ([#35](https://github.com/huuma-studio/route/pull/35))
+- The logger escapes control characters, carriage returns, ANSI escape sequences and Unicode line separators in emitted logs, and exception and request loggers sanitize untrusted error messages and request paths. ([#38](https://github.com/huuma-studio/route/pull/38))
+- `RequestContext` initializes its internal state with a null prototype (`Object.create(null)`), and `handleException()` sets default `X-Content-Type-Options: nosniff` and `Cache-Control: no-store` headers without mutating shared exception instances. ([#39](https://github.com/huuma-studio/route/pull/39))
+
 ## [0.3.2] - 2026-11-15
 
 ### Breaking
@@ -42,4 +66,5 @@ All notable changes to `@huuma/route` are listed here, starting with 0.3.2. The 
 - The body parser accepts `Content-Type` parameters and answers malformed bodies with 400. ([#9](https://github.com/huuma-studio/route/pull/9))
 - `redirectToWithoutSlash` keeps the query string. ([#10](https://github.com/huuma-studio/route/pull/10))
 
+[0.3.3]: https://jsr.io/@huuma/route@0.3.3
 [0.3.2]: https://jsr.io/@huuma/route@0.3.2
