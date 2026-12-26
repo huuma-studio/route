@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import {
   createServer as createHttpServer,
   request as httpRequest,
+  Server as HttpServer,
   type IncomingMessage,
   type ServerResponse,
 } from "node:http";
@@ -12,7 +13,6 @@ import {
 import {
   connect as connectNet,
   createServer as createNetServer,
-  Server as NetServer,
 } from "node:net";
 import { App } from "../app.ts";
 import { type NodeServer, serve, toRequest, writeResponse } from "./serve.ts";
@@ -398,15 +398,15 @@ describe("serve request and response handling", () => {
     let captured:
       | { headersTimeout: number; requestTimeout: number }
       | undefined;
-    const spy = vi.spyOn(NetServer.prototype, "listen");
-    spy.mockImplementation(function (this: NetServer, ...args: unknown[]) {
+    const spy = vi.spyOn(HttpServer.prototype, "listen");
+    spy.mockImplementation(function (this: HttpServer, ...args: unknown[]) {
       captured = this as unknown as {
         headersTimeout: number;
         requestTimeout: number;
       };
       spy.mockRestore();
-      return (this.listen as (...a: unknown[]) => NetServer)(...args);
-    } as typeof NetServer.prototype.listen);
+      return (this.listen as (...a: unknown[]) => HttpServer)(...args);
+    } as typeof HttpServer.prototype.listen);
     try {
       await start(echoUrl, { requestTimeout: 0 });
     } finally {
