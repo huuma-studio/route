@@ -71,20 +71,26 @@ if (forced) {
 
 `Deno.serve(app.init())` and `app.handle(request, connection)` keep working.
 
-Behind a reverse proxy or load balancer that terminates TLS, Node.js only sees plain HTTP, so `request.url` and redirects built from it would use `http`. Set `trustProxy` to take the scheme from `X-Forwarded-Proto` instead. Enable it only behind such a proxy, because clients can send the header too:
+Behind a reverse proxy or load balancer that terminates TLS, Node.js only sees plain HTTP, so `request.url` and redirects built from it would use `http`. Set `trustProxy` to take the scheme from `X-Forwarded-Proto` instead. Pass a hop count (such as `trustProxy: 1` behind one appending proxy) to read from the right and ignore client-prepended values, or `trustProxy: true` when your edge proxy strips client-supplied `X-Forwarded-Proto` headers. Combine with `allowedHosts` (or the runtime-neutral `allowedHosts` middleware) when your server is not behind a host-validating edge:
 
 ```typescript
-await serve(app, { port: 8000, trustProxy: true });
+await serve(app, {
+  hostname: "127.0.0.1",
+  port: 8000,
+  trustProxy: 1,
+  allowedHosts: ["app.example"],
+});
 ```
 
 ### Running in production
 
-Huuma/Route keeps the core small and leaves these to the platform or your own middleware:
+Huuma/Route keeps the core small while providing opt-in hardening options:
 
-- **Rate limiting and request timeouts.** The Node adapter uses Node's defaults (`headersTimeout` 60 s, `requestTimeout` 300 s, `keepAliveTimeout` 5 s). Put rate limits and stricter timeouts in a reverse proxy, CDN or platform (Cloudflare, Deno Deploy).
+- **Host validation.** Use the runtime-neutral `allowedHosts(["app.example"])` middleware (`jsr:@huuma/route/middleware/allowed-hosts`) on self-hosted Deno, Bun or Node servers (or `serve(app, { allowedHosts })` on Node) when no edge proxy enforces the `Host` header.
+- **Rate limiting and request timeouts.** Put rate limits at a reverse proxy, CDN or platform (Cloudflare, Deno Deploy). On Node, `serve()` defaults to Node's limits (`headersTimeout` 60 s, `requestTimeout` 300 s, `keepAliveTimeout` 5 s) and accepts `headersTimeout`, `requestTimeout`, `keepAliveTimeout`, `connectionsCheckingInterval` and `maxHeaderSize`.
 - **Security headers** such as `Strict-Transport-Security`, `Content-Security-Policy` and `X-Content-Type-Options`. Set them in a middleware or at the proxy.
-- **Body size.** Set `bodyParser({ maxBodySize })` to the largest body your API accepts.
-- **Logging.** Set `HUUMA_ENV=PROD` (or `HUUMA_LOG_LEVEL`) so only `INFO` and above is logged.
+- **Body size & JSON parsing.** Set `bodyParser({ maxBodySize })` to the largest body your API accepts. `JSONParser` strips `__proto__` and `constructor.prototype` keys by default and rejects invalid UTF-8; use `createJSONParser({ protoAction: "error" | "remove" | "ignore" })` to customize prototype handling.
+- **Logging & error redaction.** Set `HUUMA_ENV=PROD` (or `HUUMA_LOG_LEVEL`) so only `INFO` and above is logged and `5xx` `HttpException` details are redacted to `"Internal Server Error"` in client responses while the full error is still logged server-side.
 
 To serve an app from your own Node.js server or middleware, such as a Vite or Express middleware, convert the request and response with `toRequest` and `writeResponse`. Both work with `node:http` and with `node:http2`'s compatibility API, and keep the `https` scheme of requests over TLS:
 
@@ -212,18 +218,24 @@ app
 
 Built-in middlewares:
 
+- `allowedHosts` - Validate `Host` headers across all runtimes
 - `bodyParser` - Parse request bodies with JSON
 - `addSearchParamsToContext` - Parse query parameters
 - `addRawBodyToContext` - Add raw body to context
 - `logTimeToResponse` - Log request time
-- `redirectToWithoutSlash` - Redirect URLs with trailing slashes
+- `redirectToWithoutSlash` - Redirect URLs with trailing slashes (relative `Location`)
 - `Cors` - CORS support
 
 ```typescript
+import { allowedHosts } from "jsr:@huuma/route/middleware/allowed-hosts";
 import { bodyParser } from "jsr:@huuma/route/middleware/body-parser";
 import { logTimeToResponse } from "jsr:@huuma/route/middleware/log-time-to-response";
 
-app.middleware([bodyParser(), logTimeToResponse]);
+app.middleware([
+  allowedHosts(["app.example", ".api.app.example"]),
+  bodyParser(),
+  logTimeToResponse,
+]);
 ```
 
 `Cors` answers preflight requests itself, so add it as app middleware rather than per route. It also adds its headers to error responses:
@@ -283,7 +295,7 @@ app.post("/events", (ctx) => {
 });
 ```
 
-`ctx.connection.remoteAddr` holds the client address when the runtime provides it (Deno, Bun, the Node adapter, and `CF-Connecting-IP` on Workers).
+`ctx.connection.remoteAddr` holds the client address when the runtime provides it (Deno, Bun, the Node adapter, and `CF-Connecting-IP` on Cloudflare Workers). On Cloudflare Workers, `CF-Connecting-IP` is set by Cloudflare's edge; if you run on self-hosted `workerd` without a trusted proxy stripping `CF-Connecting-IP`, do not treat it as an unspoofable client IP.
 
 ## Error Handling
 
@@ -335,7 +347,7 @@ await loadAssets(app, { directory: "public" });
 Favicon("public/favicon.ico", app);
 ```
 
-Files are answered for `GET` and `HEAD` with `ETag` and `Last-Modified` (so revalidation gets `304 Not Modified`) and single byte ranges (`206 Partial Content`). The `ETag` is a hash of the content, computed once per version of a file, so it changes with every change and is the same on every server. Files over 16 MiB get a tag from their metadata instead, which also changes with every change but differs between servers. A file removed after loading answers `404`. Symlinked files and directories are followed; directory loops are skipped.
+Files are answered for `GET` and `HEAD` with `X-Content-Type-Options: nosniff`, `ETag` and `Last-Modified` (so revalidation gets `304 Not Modified`) and single byte ranges (`206 Partial Content`). Unknown extensions fall back to `application/octet-stream`. The `ETag` is a SHA-256 hash of the content, computed once per version of a file, so it changes with every change and is the same on every server. Files over 16 MiB get a hashed metadata tag instead, which also changes with every change without exposing raw filesystem metadata. A file removed after loading answers `404`. Symlinked files and directories are followed only when their resolved target stays within the static root directory and respects the `dotfiles` policy; directory loops are skipped.
 
 Hidden files and directories, whose names start with a dot (`.env`, `.git`), aren't served, except `.well-known`. Set `dotfiles: true` to serve them too.
 
@@ -426,7 +438,7 @@ Huuma/Route logs framework events through a built-in logger with severity levels
 
 Available levels, from most to least verbose: `TRACE`, `DEBUG`, `INFO`, `WARN`, `ERROR`, `FATAL`.
 
-Exceptions thrown while handling a request are logged too: client errors (4xx) at `DEBUG`, server errors (5xx and unexpected errors) at `ERROR` with their stack. Output is colored only on a terminal; `NO_COLOR` turns colors off and `FORCE_COLOR` on.
+Exceptions thrown while handling a request are logged too: client errors (4xx) at `DEBUG`, server errors (5xx and unexpected errors) at `ERROR` with their stack. Control characters and ANSI escape sequences are escaped in emitted logs (and `sanitizeLogValue()` is exported for escaping untrusted single-line values before log interpolation). Output is colored only on a terminal; `NO_COLOR` turns colors off and `FORCE_COLOR` on.
 
 ```bash
 # Only show warnings and errors. Allow explicit log-level configuration and
