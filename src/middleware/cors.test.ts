@@ -65,6 +65,16 @@ describe("Cors", () => {
       get("/", "null"),
     );
     expect(nullResponse.headers.get("access-control-allow-origin")).toBe("*");
+
+    // Requests without an Origin header also receive `*`, so shared caches
+    // can safely serve the cached response to later cross-origin requests.
+    const noOriginResponse = await corsApp({ allowedCorsDomains: ["*"] })(
+      new Request("http://localhost/"),
+    );
+    expect(noOriginResponse.headers.get("access-control-allow-origin")).toBe(
+      "*",
+    );
+    expect(noOriginResponse.headers.get("vary")).toBeNull();
   });
 
   it("rejects credentials with * or null", () => {

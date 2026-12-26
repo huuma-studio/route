@@ -54,13 +54,12 @@ export function Cors({
     hasWildcard || !!allowedCorsDomains?.includes(origin);
 
   const corsHeaders = (origin: string | null): Headers => {
-    // Wildcard responses are identical for all origins, so emit literal `*`
-    // instead of reflecting `Origin` (which would reflect `Origin: null` and
-    // fragment caches).
+    // Wildcard responses are identical for all origins (including requests
+    // without an `Origin` header), so emit literal `*` unconditionally so
+    // shared caches can reuse the response for cross-origin requests without
+    // fragmenting on `Vary: Origin`.
     if (hasWildcard) {
-      const headers = new Headers();
-      if (!origin) return headers;
-      headers.set("Access-Control-Allow-Origin", "*");
+      const headers = new Headers({ "Access-Control-Allow-Origin": "*" });
       if (exposedCorsHeaders) {
         headers.set(
           "Access-Control-Expose-Headers",
