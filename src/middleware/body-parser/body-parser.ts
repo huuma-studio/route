@@ -41,13 +41,20 @@ export function bodyParser(
     if (!ctx.request.body) {
       return next();
     }
+    const contentLength = Number(ctx.request.headers.get("content-length"));
+    if (contentLength > options.maxBodySize) {
+      // Refuse before reading anything, regardless of Content-Type.
+      void ctx.request.body.cancel().catch(() => {});
+      throw tooLarge(options.maxBodySize);
+    }
     const contentType = mediaType(ctx.request.headers.get("content-type"));
     const parser = contentType
       ? parsers?.find((p) => p.mimeType.toLowerCase() === contentType)
       : undefined;
     // Reject unsupported media types before buffering any request bytes.
+    // Don't cancel ctx.request.body here: on Node, destroying an unfinished
+    // IncomingMessage can close the socket before the 415 response is written.
     if (contentType && typeof parser?.parse !== "function") {
-      void ctx.request.body.cancel().catch(() => {});
       throw new UnsupportedMediaTypeException(
         "Content type of request not supported",
       );
@@ -56,12 +63,6 @@ export function bodyParser(
     // buffer it into memory only to discard it.
     if (!contentType && !options.keepRaw) {
       return next();
-    }
-    const contentLength = Number(ctx.request.headers.get("content-length"));
-    if (contentLength > options.maxBodySize) {
-      // Refuse before reading anything.
-      void ctx.request.body.cancel().catch(() => {});
-      throw tooLarge(options.maxBodySize);
     }
     const buffer = await readToMaxSize(ctx.request.body, options.maxBodySize);
     if (options.keepRaw) {

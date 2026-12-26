@@ -221,14 +221,17 @@ describe("Body Parser security hardening:", () => {
   it("rejects unsupported Content-Type before reading the body stream", async () => {
     let pulled = false;
     let cancelled = false;
-    const body = new ReadableStream<Uint8Array>({
-      pull() {
-        pulled = true;
+    const body = new ReadableStream<Uint8Array>(
+      {
+        pull() {
+          pulled = true;
+        },
+        cancel() {
+          cancelled = true;
+        },
       },
-      cancel() {
-        cancelled = true;
-      },
-    });
+      { highWaterMark: 0 },
+    );
     const request = new Request("https://huuma.studio", {
       method: "POST",
       headers: { "content-type": "text/plain" },
@@ -241,7 +244,34 @@ describe("Body Parser security hardening:", () => {
     ).rejects.toThrow(UnsupportedMediaTypeException);
     await Promise.resolve();
     expect(pulled).toBe(false);
-    expect(cancelled).toBe(true);
+    expect(cancelled).toBe(false);
+    expect(request.bodyUsed).toBe(false);
+  });
+
+  it("still rejects oversized Content-Length when Content-Type is missing and keepRaw is false", async () => {
+    let pulled = false;
+    const body = new ReadableStream<Uint8Array>(
+      {
+        pull() {
+          pulled = true;
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const request = new Request("https://huuma.studio", {
+      method: "POST",
+      headers: { "content-length": "100" },
+      body,
+      duplex: "half",
+    } as RequestInit);
+
+    await expect(
+      bodyParser({ maxBodySize: 10 })(
+        { request } as RequestContext,
+        next,
+      ) as Promise<Response>,
+    ).rejects.toThrow(EntityTooLargeException);
+    expect(pulled).toBe(false);
   });
 
   it("does not buffer the body when Content-Type is missing and keepRaw is false", async () => {
