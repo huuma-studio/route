@@ -260,12 +260,26 @@ describe("loadStaticFiles", () => {
     });
   });
 
-  it("sets the content type from the file extension", async () => {
+  it("sets the content type from the file extension and X-Content-Type-Options: nosniff", async () => {
     await withFixture(async (directory) => {
+      await writeFile(join(directory, "UPPER.HTML"), "<h1>Upper</h1>");
+      await writeFile(join(directory, "unknown.unknownext"), "raw");
       const app = await loadStaticFiles(new App(), { directory });
       const html = await get(app, "/index.html");
       await html.body?.cancel();
       expect(html.headers.get("Content-Type") ?? "").toMatch(/^text\/html/);
+      expect(html.headers.get("X-Content-Type-Options")).toEqual("nosniff");
+
+      const upper = await get(app, "/UPPER.HTML");
+      await upper.body?.cancel();
+      expect(upper.headers.get("Content-Type") ?? "").toMatch(/^text\/html/);
+
+      const unknown = await get(app, "/unknown.unknownext");
+      await unknown.body?.cancel();
+      expect(unknown.headers.get("Content-Type")).toEqual(
+        "application/octet-stream",
+      );
+
       const css = await get(app, "/css/app.css");
       await css.body?.cancel();
       expect(css.headers.get("Content-Type") ?? "").toMatch(/^text\/css/);
@@ -479,6 +493,73 @@ describe("loadStaticFiles symlinks and errors", () => {
     });
   });
 
+  it("rejects path traversal in loadStaticFiles and registerStaticFiles", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await withFixture(async (directory) => {
+        await writeFile(join(directory, "..", "secret.txt"), "TOP_SECRET");
+        const app = await loadStaticFiles(new App(), {
+          directory,
+          path: "..",
+        });
+        const response = await get(app, "/../secret.txt");
+        await response.body?.cancel();
+        expect(response.status).toEqual(404);
+
+        expect(() =>
+          registerStaticFiles(new App(), {
+            directory,
+            path: "../secret.txt",
+          }),
+        ).toThrow(RangeError);
+      });
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("skips symlinks resolving outside the static root or to hidden files", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await withFixture(async (directory) => {
+        const outside = join(directory, "..", "outside");
+        await mkdir(outside, { recursive: true });
+        await writeFile(join(outside, "secret.txt"), "OUTSIDE");
+        await writeFile(join(directory, ".env"), "SECRET=1");
+
+        await symlink(
+          join(outside, "secret.txt"),
+          join(directory, "escape-file.txt"),
+        );
+        await symlink(outside, join(directory, "escape-dir"));
+        await symlink(join(directory, ".env"), join(directory, "config.txt"));
+
+        const app = await loadStaticFiles(new App(), { directory });
+        for (const path of [
+          "/escape-file.txt",
+          "/escape-dir/secret.txt",
+          "/config.txt",
+        ]) {
+          const response = await get(app, path);
+          await response.body?.cancel();
+          expect(response.status, path).toEqual(404);
+        }
+
+        // Replacing a registered file with an outside symlink is also blocked at serve time.
+        await rm(join(directory, "index.html"));
+        await symlink(
+          join(outside, "secret.txt"),
+          join(directory, "index.html"),
+        );
+        const swapped = await get(app, "/index.html");
+        await swapped.body?.cancel();
+        expect(swapped.status).toEqual(404);
+      });
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it("stops at symlink loops and broken symlinks", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
@@ -544,7 +625,7 @@ describe("static file responses", () => {
       const first = await get(app, "/digits.txt");
       await first.body?.cancel();
       const etag = first.headers.get("ETag")!;
-      expect(etag).toMatch(/^"[\w-]{27}"$/);
+      expect(etag).toMatch(/^"[\w-]{43}"$/);
 
       for (const ifNoneMatch of [etag, `W/${etag}`, `"other", ${etag}`, "*"]) {
         const response = await get(app, "/digits.txt", {
@@ -636,7 +717,8 @@ describe("static file responses", () => {
         },
       );
       expect(reads).toEqual(0);
-      expect(etag).toMatch(/^"[0-9a-f]+(-[0-9a-f]+){4}"$/);
+      // Hashed metadata ETag (SHA-256 base64url) rather than raw dev/inode values.
+      expect(etag).toMatch(/^"[\w-]{43}"$/);
 
       const cached = await get(app, "/large.bin", {
         headers: { "If-None-Match": etag },
