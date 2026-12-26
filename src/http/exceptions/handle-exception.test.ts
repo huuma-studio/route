@@ -76,6 +76,20 @@ describe("handleException logging", () => {
     );
   });
 
+  it("keeps a server error's message from forging log lines", () => {
+    const { error } = spies();
+    handleException(
+      Object.assign(new Error("No user x\n24.12.2026 FORGED"), {
+        cause: new TypeError("y\nCaused by: FORGED"),
+      }),
+    );
+    const line = String(error.mock.calls[0][0]);
+    expect(line).toContain("Error: No user x\\n24.12.2026 FORGED\n    at ");
+    expect(line).toContain(
+      "\nCaused by: TypeError: y\\nCaused by: FORGED\n    at ",
+    );
+  });
+
   it("logs the causes of server errors with their stacks", () => {
     const { error } = spies();
     handleException(

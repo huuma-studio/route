@@ -1,5 +1,6 @@
 import type { AppContext } from "../app.ts";
 import type { ProtocolConnectionInfo, ProtocolPlatform } from "../protocol.ts";
+import { formatError } from "../utils/format-error.ts";
 import { error } from "../utils/logger.ts";
 import { BadRequestException } from "./exceptions/bad-request-exception.ts";
 import type { HttpMethod } from "./http-method.ts";
@@ -96,12 +97,7 @@ export class RequestContext<
       return;
     }
     promise.catch((reason: unknown) => {
-      error(
-        "WAIT UNTIL",
-        reason instanceof Error
-          ? (reason.stack ?? reason.message)
-          : String(reason),
-      );
+      error("WAIT UNTIL", formatError(reason));
     });
   };
 

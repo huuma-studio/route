@@ -9,6 +9,7 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 import type { ProtocolConnectionInfo } from "../protocol.ts";
+import { formatError } from "../utils/format-error.ts";
 import { error, info } from "../utils/logger.ts";
 
 /** Anything with a standard fetch handler, such as an `App`. */
@@ -294,7 +295,7 @@ async function respond(
     await writeResponse(response, res);
   } catch (e) {
     // A failure fails this request only, never the server.
-    error("NODE", e instanceof Error ? (e.stack ?? e.message) : String(e));
+    error("NODE", formatError(e));
     if (res.headersSent) {
       // The body failed while streaming: the client gets a truncated
       // response.
