@@ -106,7 +106,7 @@ export class RequestContext<
   };
 
   set: Set<T> = (key: string, value: unknown) => {
-    this.#state ??= {};
+    this.#state ??= Object.create(null) as NonNullable<T["State"]>;
     this.#state[key] = value;
   };
 
