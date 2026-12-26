@@ -63,6 +63,19 @@ describe("handleException logging", () => {
     );
   });
 
+  it("escapes control characters and newlines in logged error messages", () => {
+    const { log } = spies();
+    handleException(
+      Object.assign(new BadRequestException("Bad\n24.12.2026 FORGED\x1b[31m"), {
+        cause: new SyntaxError("Unexpected\r\ntoken"),
+      }),
+    );
+    const line = String(log.mock.calls[0][0]);
+    expect(line).toContain(
+      "400 Bad\\n24.12.2026 FORGED\\x1b[31m\nCaused by: Unexpected\\r\\ntoken",
+    );
+  });
+
   it("logs the causes of server errors with their stacks", () => {
     const { error } = spies();
     handleException(
