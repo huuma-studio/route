@@ -114,32 +114,32 @@ async function readAll(
   reader: ReadableStreamDefaultReader<Uint8Array>,
   maxBodySize: number,
 ): Promise<Uint8Array> {
-  const chunks: Uint8Array[] = [];
-  let totalLength = 0;
+  // Chunks are copied into one buffer instead of being kept until the end:
+  // each one costs a few hundred bytes of its own, so a body sent in one-byte
+  // chunks would take many times `maxBodySize`.
+  let buffer = new Uint8Array(0);
+  let length = 0;
   while (true) {
     const { done, value } = await reader.read();
     if (done) {
       break;
     }
-    if (totalLength + value.byteLength > maxBodySize) {
+    const needed = length + value.byteLength;
+    if (needed > maxBodySize) {
       // Stop the upload instead of leaving the stream locked and unread.
       void reader.cancel().catch(() => {});
       throw tooLarge(maxBodySize);
     }
-    chunks.push(value);
-    totalLength += value.byteLength;
+    if (needed > buffer.byteLength) {
+      // Doubling keeps the number of copies low.
+      const grown = new Uint8Array(
+        Math.min(maxBodySize, Math.max(needed, buffer.byteLength * 2)),
+      );
+      grown.set(buffer.subarray(0, length));
+      buffer = grown;
+    }
+    buffer.set(value, length);
+    length = needed;
   }
-  if (chunks.length === 0) {
-    return new Uint8Array(0);
-  }
-  if (chunks.length === 1) {
-    return chunks[0];
-  }
-  const result = new Uint8Array(totalLength);
-  let offset = 0;
-  for (const chunk of chunks) {
-    result.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return result;
+  return length === buffer.byteLength ? buffer : buffer.slice(0, length);
 }

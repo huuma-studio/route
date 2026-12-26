@@ -65,4 +65,27 @@ describe("readToMaxSize:", () => {
     const result = await readToMaxSize(streamOf(...chunks), 10);
     expect(result).toEqual(encode("ababababab"));
   });
+
+  it("copies each chunk instead of keeping it until the body ends", async () => {
+    // Every kept chunk costs far more memory than its bytes. The producer
+    // reuses one buffer, so a kept chunk would show the last value.
+    const reused = new Uint8Array(1);
+    let next = 0;
+    const stream = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          if (next === 10_000) return controller.close();
+          reused[0] = next++ % 251;
+          controller.enqueue(reused);
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const result = await readToMaxSize(stream, 10_000);
+    expect(result).toEqual(
+      Uint8Array.from({ length: 10_000 }, (_, i) => i % 251),
+    );
+    // `ctx.rawContent.buffer` holds the body only, without spare capacity.
+    expect(result.buffer.byteLength).toBe(10_000);
+  });
 });
