@@ -12,10 +12,11 @@ import {
 import {
   connect as connectNet,
   createServer as createNetServer,
+  Server as NetServer,
 } from "node:net";
 import { App } from "../app.ts";
 import { type NodeServer, serve, toRequest, writeResponse } from "./serve.ts";
-import { afterEach, describe, it } from "vite-plus/test";
+import { afterEach, describe, it, vi } from "vite-plus/test";
 
 let server: NodeServer | undefined;
 const servers: { close(callback: () => void): void }[] = [];
@@ -391,6 +392,28 @@ describe("serve request and response handling", () => {
       await rawGet(base, "/page", { Host: "app.example" }),
       "app.example /page",
     );
+  });
+
+  it("keeps Node's default 60s headersTimeout when requestTimeout is 0", async () => {
+    let captured:
+      | { headersTimeout: number; requestTimeout: number }
+      | undefined;
+    const spy = vi.spyOn(NetServer.prototype, "listen");
+    spy.mockImplementation(function (this: NetServer, ...args: unknown[]) {
+      captured = this as unknown as {
+        headersTimeout: number;
+        requestTimeout: number;
+      };
+      spy.mockRestore();
+      return (this.listen as (...a: unknown[]) => NetServer)(...args);
+    } as typeof NetServer.prototype.listen);
+    try {
+      await start(echoUrl, { requestTimeout: 0 });
+    } finally {
+      spy.mockRestore();
+    }
+    assert.equal(captured?.requestTimeout, 0);
+    assert.equal(captured?.headersTimeout, 60_000);
   });
 
   it("enforces short headersTimeout promptly without waiting for Node's 30s sweep", async () => {

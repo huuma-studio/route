@@ -152,10 +152,15 @@ export function serve(
   const validationError = validateServerOptions(options);
   if (validationError) return Promise.reject(validationError);
 
-  const shortestTimeout = [
-    options?.headersTimeout,
-    options?.requestTimeout,
-  ].filter((value): value is number => value !== undefined && value > 0);
+  // Passing `requestTimeout: 0` into `createServer` would make Node compute
+  // `headersTimeout = Math.min(60_000, 0) = 0`, silently disabling Slowloris
+  // protection; keep Node's 60s default unless `headersTimeout` was set.
+  const headersTimeout =
+    options?.headersTimeout ??
+    (options?.requestTimeout === 0 ? 60_000 : undefined);
+  const shortestTimeout = [headersTimeout, options?.requestTimeout].filter(
+    (value): value is number => value !== undefined && value > 0,
+  );
   // Node checks headersTimeout and requestTimeout on a periodic sweep whose
   // default interval is 30s; shorten it automatically for tighter timeouts.
   const connectionsCheckingInterval =
@@ -172,9 +177,7 @@ export function serve(
       ...(options?.maxHeaderSize !== undefined
         ? { maxHeaderSize: options.maxHeaderSize }
         : {}),
-      ...(options?.headersTimeout !== undefined
-        ? { headersTimeout: options.headersTimeout }
-        : {}),
+      ...(headersTimeout !== undefined ? { headersTimeout } : {}),
       ...(options?.requestTimeout !== undefined
         ? { requestTimeout: options.requestTimeout }
         : {}),
