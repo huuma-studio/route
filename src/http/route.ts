@@ -2,7 +2,7 @@ import type { HttpMethod } from "./http-method.ts";
 import type { Handler, RouteParams } from "./request.ts";
 import { handle, type Middleware } from "../middleware/middleware.ts";
 import type { AppContext } from "../app.ts";
-import { routeChanged } from "./route-revision.ts";
+import { notifyRouteChanged } from "./route-revision.ts";
 
 export class Route<T extends AppContext> {
   #path!: URLPattern;
@@ -11,7 +11,7 @@ export class Route<T extends AppContext> {
   }
   set path(path: URLPattern) {
     this.#path = path;
-    routeChanged();
+    notifyRouteChanged(this);
   }
 
   #method!: HttpMethod;
@@ -20,7 +20,7 @@ export class Route<T extends AppContext> {
   }
   set method(method: HttpMethod) {
     this.#method = method;
-    routeChanged();
+    notifyRouteChanged(this);
   }
 
   handler: Handler<T>;

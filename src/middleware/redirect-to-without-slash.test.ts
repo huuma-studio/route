@@ -12,27 +12,35 @@ function redirect(url: string) {
 }
 
 describe("redirectToWithoutSlash", () => {
-  it("redirects a path with a trailing slash", async () => {
+  it("redirects a path with a trailing slash using a relative Location", async () => {
     const response = await redirect("http://localhost/users/");
     expect(response.status).toBe(302);
-    expect(response.headers.get("location")).toBe("http://localhost/users");
+    expect(response.headers.get("location")).toBe("/users");
   });
 
   it("keeps the query string", async () => {
     const response = await redirect("http://localhost/users/?page=2&q=a/");
-    expect(response.headers.get("location")).toBe(
-      "http://localhost/users?page=2&q=a/",
-    );
+    expect(response.headers.get("location")).toBe("/users?page=2&q=a/");
   });
 
   it("strips repeated trailing slashes in one redirect", async () => {
     const response = await redirect("http://localhost/users///");
-    expect(response.headers.get("location")).toBe("http://localhost/users");
+    expect(response.headers.get("location")).toBe("/users");
   });
 
   it("redirects // to the root", async () => {
     const response = await redirect("http://localhost//");
-    expect(response.headers.get("location")).toBe("http://localhost/");
+    expect(response.headers.get("location")).toBe("/");
+  });
+
+  it("prevents open redirects from untrusted hosts and leading double slashes", async () => {
+    const hostResponse = await redirect("http://evil.example/login/");
+    expect(hostResponse.status).toBe(302);
+    expect(hostResponse.headers.get("location")).toBe("/login");
+
+    const protoRelResponse = await redirect("http://localhost//evil.example/");
+    expect(protoRelResponse.status).toBe(302);
+    expect(protoRelResponse.headers.get("location")).toBe("/evil.example");
   });
 
   it("does not redirect the root", async () => {

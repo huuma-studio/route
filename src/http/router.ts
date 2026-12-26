@@ -7,13 +7,14 @@ import { HttpMethod } from "./http-method.ts";
 import {
   type ControllerConstructor,
   type ControllerProperty,
+  decodeUrlParams,
   type Handler,
   method,
   type RequestContext,
   type UrlParams,
 } from "./request.ts";
 import { Route } from "./route.ts";
-import { routeRevision } from "./route-revision.ts";
+import { watchRoute } from "./route-revision.ts";
 
 type RouteMatch<T extends AppContext> = {
   route: Route<T>;
@@ -31,7 +32,6 @@ type MethodIndex<T extends AppContext> = {
 };
 
 type RouteIndex<T extends AppContext> = {
-  revision: number;
   methods: Map<HttpMethod, MethodIndex<T>>;
   // For the `Allow` header of a 405.
   exactMethods: Map<string, Entry<T>[]>;
@@ -98,17 +98,13 @@ export class Router<T extends AppContext> {
       method: toRoute.method,
       handler,
     });
-    const existingRoute = this.#routes.find((route) => {
-      return (
-        route.path.pathname === toRoute.path && route.method === toRoute.method
-      );
+    // No duplicate check here: a group can still prefix this route, so its
+    // final path isn't known yet. `list()` warns about duplicates.
+    watchRoute(route, () => {
+      this.#index = undefined;
     });
-    if (existingRoute) {
-      throw new Error(
-        `Route for ${toRoute.method} ${toRoute.path} already exists`,
-      );
-    }
     this.#routes.push(route);
+    this.#index = undefined;
     return route;
   }
 
@@ -135,7 +131,8 @@ export class Router<T extends AppContext> {
       );
     }
 
-    ctx.params = match.params;
+    // URLPattern keeps the escapes, so `/blog/caf%C3%A9` gives `caf%C3%A9`.
+    ctx.params = match.params && decodeUrlParams(match.params, pathname);
 
     return handle(ctx, match.route.chain, match.route.handler);
   };
@@ -165,10 +162,8 @@ export class Router<T extends AppContext> {
   }
 
   #indexed(): RouteIndex<T> {
-    const revision = routeRevision();
-    if (this.#index?.revision === revision) return this.#index;
+    if (this.#index) return this.#index;
     const index: RouteIndex<T> = {
-      revision,
       methods: new Map(),
       exactMethods: new Map(),
       patterns: [],
@@ -213,5 +208,25 @@ function exactPath(pattern: URLPattern): string | undefined {
     path += char;
   }
   // Leaves anything this parser misreads to pattern matching.
-  return pattern.test({ pathname: path }) ? path : undefined;
+  if (!pattern.test({ pathname: path })) return undefined;
+  // Case-insensitive patterns (`{ ignoreCase: true }`) match multiple
+  // spellings, so keep them in the pattern-matching list.
+  const alt = toggleCase(path);
+  if (alt !== undefined && pattern.test({ pathname: alt })) return undefined;
+  return path;
+}
+
+function toggleCase(path: string): string | undefined {
+  for (let i = 0; i < path.length; i++) {
+    const char = path[i];
+    const lower = char.toLowerCase();
+    if (lower !== char) {
+      return `${path.slice(0, i)}${lower}${path.slice(i + 1)}`;
+    }
+    const upper = char.toUpperCase();
+    if (upper !== char) {
+      return `${path.slice(0, i)}${upper}${path.slice(i + 1)}`;
+    }
+  }
+  return undefined;
 }

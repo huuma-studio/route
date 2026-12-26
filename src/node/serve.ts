@@ -4,7 +4,7 @@ import {
   type ServerResponse,
 } from "node:http";
 import type { Http2ServerRequest, Http2ServerResponse } from "node:http2";
-import type { AddressInfo } from "node:net";
+import type { AddressInfo, Socket } from "node:net";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { ReadableStream as NodeReadableStream } from "node:stream/web";
@@ -29,25 +29,75 @@ export type ServeOptions = {
    * listening, `serve` rejects with the abort reason and no server stays open.
    */
   signal?: AbortSignal;
+  /**
+   * Grace period in milliseconds after shutdown starts, before remaining
+   * connections are forcibly closed. Default: 30_000. Use 0 for no grace
+   * period. Must be an integer between 0 and 2_147_483_647.
+   */
+  shutdownTimeout?: number;
+  /** Maximum time in milliseconds to receive the complete HTTP headers. */
+  headersTimeout?: number;
+  /** Maximum time in milliseconds to receive the entire request. */
+  requestTimeout?: number;
+  /** Idle keep-alive timeout in milliseconds before closing a socket. */
+  keepAliveTimeout?: number;
+  /**
+   * Interval in milliseconds at which Node checks `headersTimeout` and
+   * `requestTimeout`. Defaults to Node's 30_000 ms, or half the shortest
+   * positive `headersTimeout` / `requestTimeout` when smaller.
+   */
+  connectionsCheckingInterval?: number;
+  /** Maximum length of request headers in bytes. */
+  maxHeaderSize?: number;
 } & ToRequestOptions;
 
 export type ToRequestOptions = {
   /**
    * Takes the scheme from the `X-Forwarded-Proto` header, which a reverse
    * proxy or load balancer that terminates TLS sets, so `request.url` (and
-   * redirects built from it) keep `https`. Enable it only behind such a
-   * proxy: clients can send the header too. Defaults to `false`.
+   * redirects built from it) keep `https`.
+   *
+   * - `false` (default): ignore `X-Forwarded-Proto`.
+   * - `true`: read the leftmost value (safe only when the edge proxy strips or
+   *   overwrites client-supplied `X-Forwarded-Proto` headers).
+   * - positive integer `n`: trust `n` proxy hops from the right (safe when
+   *   proxies append to `X-Forwarded-Proto`).
    */
-  trustProxy?: boolean;
+  trustProxy?: boolean | number;
+  /**
+   * Allowed `Host` / `:authority` values (case-insensitive), such as
+   * `["example.com", "example.com:8000"]`. When set, requests with missing or
+   * unlisted hosts are rejected with a `TypeError` (answered as `400 Bad
+   * Request` by `serve`).
+   */
+  allowedHosts?: string[];
+};
+
+/** How a server shut down. */
+export type ShutdownResult = {
+  /**
+   * `true` when connections were still open at the `shutdownTimeout`
+   * deadline and were closed forcibly, cutting off their requests. `false`
+   * when every connection finished or was idle in time.
+   */
+  forced: boolean;
 };
 
 export type NodeServer = {
   hostname: string;
   port: number;
-  /** Resolves once the server is closed. */
-  finished: Promise<void>;
-  /** Stops accepting connections and resolves once the server is closed. */
-  shutdown(): Promise<void>;
+  /**
+   * Resolves once the server is closed, with the same result as
+   * `shutdown()`, also when the server's `signal` shut it down.
+   */
+  finished: Promise<ShutdownResult>;
+  /**
+   * Stops accepting connections, lets requests finish during the configured
+   * grace period, then closes any remaining connections. Resolves once
+   * closed, with whether the deadline had to close connections. Repeated
+   * calls return the same promise.
+   */
+  shutdown(): Promise<ShutdownResult>;
 };
 
 /**
@@ -87,31 +137,112 @@ export function serve(
 ): Promise<NodeServer> {
   const signal = options?.signal;
   if (signal?.aborted) return Promise.reject(signal.reason);
+  const shutdownTimeout = options?.shutdownTimeout ?? 30_000;
+  if (
+    !Number.isInteger(shutdownTimeout) ||
+    shutdownTimeout < 0 ||
+    shutdownTimeout > 2_147_483_647
+  ) {
+    return Promise.reject(
+      new RangeError(
+        "shutdownTimeout must be an integer between 0 and 2147483647",
+      ),
+    );
+  }
+  const validationError = validateServerOptions(options);
+  if (validationError) return Promise.reject(validationError);
 
-  const server = createServer((req, res) => {
-    void respond(handler, req, res, { trustProxy: options?.trustProxy });
+  // Passing `requestTimeout: 0` into `createServer` would make Node compute
+  // `headersTimeout = Math.min(60_000, 0) = 0`, silently disabling Slowloris
+  // protection; keep Node's 60s default unless `headersTimeout` was set.
+  const headersTimeout =
+    options?.headersTimeout ??
+    (options?.requestTimeout === 0 ? 60_000 : undefined);
+  const shortestTimeout = [headersTimeout, options?.requestTimeout].filter(
+    (value): value is number => value !== undefined && value > 0,
+  );
+  // Node checks headersTimeout and requestTimeout on a periodic sweep whose
+  // default interval is 30s; shorten it automatically for tighter timeouts.
+  const connectionsCheckingInterval =
+    options?.connectionsCheckingInterval ??
+    (shortestTimeout.length
+      ? Math.min(
+          30_000,
+          Math.max(1, Math.floor(Math.min(...shortestTimeout) / 2)),
+        )
+      : undefined);
+
+  const server = createServer(
+    {
+      ...(options?.maxHeaderSize !== undefined
+        ? { maxHeaderSize: options.maxHeaderSize }
+        : {}),
+      ...(headersTimeout !== undefined ? { headersTimeout } : {}),
+      ...(options?.requestTimeout !== undefined
+        ? { requestTimeout: options.requestTimeout }
+        : {}),
+      ...(options?.keepAliveTimeout !== undefined
+        ? { keepAliveTimeout: options.keepAliveTimeout }
+        : {}),
+      ...(connectionsCheckingInterval !== undefined
+        ? { connectionsCheckingInterval }
+        : {}),
+    },
+    (req, res) => {
+      void respond(handler, req, res, {
+        trustProxy: options?.trustProxy,
+        allowedHosts: options?.allowedHosts,
+      });
+    },
+  );
+
+  // Open connections, to tell at the deadline whether any are left to close.
+  const sockets = new Set<Socket>();
+  server.on("connection", (socket: Socket) => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
   });
 
-  const finished = new Promise<void>((resolve) => {
-    server.once("close", () => resolve());
+  let shutdownTimer: ReturnType<typeof setTimeout> | undefined;
+  let forced = false;
+  const finished = new Promise<ShutdownResult>((resolve) => {
+    server.once("close", () => {
+      clearTimeout(shutdownTimer);
+      signal?.removeEventListener("abort", onAbort);
+      resolve({ forced });
+    });
   });
   // Tracked here because `server.listening` turns true before the listen
   // callback on Bun; closing then would skip the callback.
   let started = false;
-  const shutdown = (): Promise<void> => {
+  const shutdown = (): Promise<ShutdownResult> => {
     if (started) {
       started = false;
+      // Start the deadline only once. It must not keep an otherwise closed
+      // server alive, and the close event clears it after graceful completion.
+      shutdownTimer = setTimeout(() => {
+        // Idle connections were destroyed when the shutdown started, but
+        // their close events may still be pending.
+        forced = [...sockets].some((socket) => !socket.destroyed);
+        server.closeAllConnections();
+      }, shutdownTimeout);
+      shutdownTimer.unref();
       server.close();
       server.closeIdleConnections();
     }
     return finished;
   };
-  signal?.addEventListener("abort", () => void shutdown(), { once: true });
+  const onAbort = () => void shutdown();
+  signal?.addEventListener("abort", onAbort, { once: true });
 
   return new Promise((resolve, reject) => {
-    server.once("error", reject);
+    const onError = (error: Error) => {
+      signal?.removeEventListener("abort", onAbort);
+      reject(error);
+    };
+    server.once("error", onError);
     server.listen(options?.port ?? 8000, options?.hostname ?? "0.0.0.0", () => {
-      server.off("error", reject);
+      server.off("error", onError);
       started = true;
       // Aborted while starting: the abort listener found nothing to close yet.
       if (signal?.aborted) {
@@ -179,18 +310,20 @@ async function respond(
  * Converts a Node request into a web `Request` with a streamed body, for
  * serving a fetch handler from your own Node server or middleware.
  *
- * The URL's host is the `Host` header, or HTTP/2's `:authority`, as long as
- * it can't change the path; otherwise it is `localhost`. The scheme is
- * `https` for requests over TLS. A path that starts with `//` stays a path,
- * the target `*` (`OPTIONS *`) becomes the path `/*`, and an absolute-form
- * target (`http://host/path`) is used as it is.
+ * The URL's host is HTTP/2's `:authority` or the `Host` header, as long as it
+ * can't change the path; otherwise it is `localhost` (or rejected when
+ * `allowedHosts` is set). The scheme is `https` for requests over TLS, or from
+ * `X-Forwarded-Proto` when `trustProxy` is enabled. A path that starts with
+ * `//` stays a path, the target `*` (`OPTIONS *`) becomes the path `/*`, and
+ * an absolute-form target (`http://host/path`) keeps only its path and query
+ * so it can't override the connection's scheme or host.
  *
  * `signal` becomes the request's signal; abort it when the client goes away.
- * With `trustProxy`, the scheme comes from `X-Forwarded-Proto`.
  *
  * @throws {TypeError} For a request target that is neither a path, an
- * absolute `http:`/`https:` URL nor `*`, and, on Node.js, for a method a web
- * `Request` doesn't allow (`CONNECT`, `TRACE`). Answer those with
+ * absolute `http:`/`https:` URL nor `*`, for mismatched `:authority`/`Host`
+ * headers, for a host not in `allowedHosts`, and, on Node.js, for a method a
+ * web `Request` doesn't allow (`CONNECT`, `TRACE`). Answer those with
  * `400 Bad Request`.
  */
 export function toRequest(
@@ -198,6 +331,8 @@ export function toRequest(
   signal: AbortSignal,
   options?: ToRequestOptions,
 ): Request {
+  validateTrustProxy(options?.trustProxy);
+
   const headers = new Headers();
   for (let i = 0; i < req.rawHeaders.length; i += 2) {
     const name = req.rawHeaders[i];
@@ -205,16 +340,36 @@ export function toRequest(
     if (!name.startsWith(":")) headers.append(name, req.rawHeaders[i + 1]);
   }
 
-  // HTTP/2 sends the host as the `:authority` pseudo-header instead of a
-  // Host header.
-  const host =
-    [req.headers.host, req.headers[":authority"]].find(
-      (value): value is string =>
-        typeof value === "string" && VALID_HOST.test(value),
-    ) ?? "localhost";
+  // Prefer HTTP/2 `:authority` over `Host`, and reject mismatched pairs
+  // (RFC 9113, 8.3.1).
+  const authority = req.headers[":authority"];
+  const hostHeader = req.headers.host;
+  if (
+    typeof authority === "string" &&
+    typeof hostHeader === "string" &&
+    authority.toLowerCase() !== hostHeader.toLowerCase()
+  ) {
+    throw new TypeError("Mismatched :authority and Host headers");
+  }
+  const rawHost = [authority, hostHeader].find(
+    (value): value is string =>
+      typeof value === "string" && VALID_HOST.test(value),
+  );
+  if (options?.allowedHosts !== undefined) {
+    const allowed = options.allowedHosts.some(
+      (entry) =>
+        rawHost !== undefined && entry.toLowerCase() === rawHost.toLowerCase(),
+    );
+    if (!allowed) {
+      throw new TypeError(`Host not allowed: ${JSON.stringify(rawHost ?? "")}`);
+    }
+  }
+  const host = rawHost ?? "localhost";
   // The scheme matters for redirects an app builds from `request.url`.
   const scheme =
-    (options?.trustProxy ? forwardedProto(req) : undefined) ??
+    (options?.trustProxy
+      ? forwardedProto(req, options.trustProxy)
+      : undefined) ??
     ((req.socket as { encrypted?: boolean } | undefined)?.encrypted
       ? "https"
       : "http");
@@ -230,7 +385,13 @@ export function toRequest(
   } else if (target.startsWith("/")) {
     url = `${scheme}://${host}${target}`;
   } else if (ABSOLUTE_FORM.test(target)) {
-    url = target;
+    // Only take the path and query so an absolute-form target can't spoof the
+    // scheme (bypassing `trustProxy: false`) or inject an untrusted host.
+    const parsed = new URL(target);
+    if (parsed.username || parsed.password) {
+      throw new TypeError("Credentials are not allowed in request target");
+    }
+    url = `${scheme}://${host}${parsed.pathname}${parsed.search}`;
   } else {
     throw new TypeError(`Invalid request target: ${JSON.stringify(target)}`);
   }
@@ -306,14 +467,63 @@ export async function writeResponse(
   }
 }
 
-// The first proxy's value, as in `https, http` after a chain of proxies.
-function forwardedProto(req: NodeRequest): "http" | "https" | undefined {
+function forwardedProto(
+  req: NodeRequest,
+  trustProxy: true | number,
+): "http" | "https" | undefined {
   const header = req.headers["x-forwarded-proto"];
-  const value = (Array.isArray(header) ? header[0] : header)
-    ?.split(",")[0]
-    .trim()
-    .toLowerCase();
+  const raw = Array.isArray(header) ? header.join(",") : header;
+  if (!raw) return undefined;
+  // Keep blank entries intact so empty commas never shift hop indices.
+  const values = raw.split(",").map((part) => part.trim().toLowerCase());
+  // `true` reads the leftmost value (assuming the edge proxy strips client
+  // headers); a hop count `n` reads the n-th proxy from the right, falling
+  // back to the socket if fewer than `n` entries were forwarded.
+  const index = trustProxy === true ? 0 : values.length - trustProxy;
+  if (index < 0) return undefined;
+  const value = values[index];
   return value === "http" || value === "https" ? value : undefined;
+}
+
+function validateTrustProxy(trustProxy: boolean | number | undefined): void {
+  if (
+    typeof trustProxy === "number" &&
+    (!Number.isInteger(trustProxy) || trustProxy < 0)
+  ) {
+    throw new RangeError(
+      "trustProxy must be a boolean or a non-negative integer",
+    );
+  }
+}
+
+function validateServerOptions(
+  options: ServeOptions | undefined,
+): RangeError | undefined {
+  try {
+    validateTrustProxy(options?.trustProxy);
+  } catch (e) {
+    return e as RangeError;
+  }
+  for (const name of [
+    "headersTimeout",
+    "requestTimeout",
+    "keepAliveTimeout",
+  ] as const) {
+    const value = options?.[name];
+    if (value !== undefined && (!Number.isInteger(value) || value < 0)) {
+      return new RangeError(`${name} must be a non-negative integer`);
+    }
+  }
+  for (const name of [
+    "maxHeaderSize",
+    "connectionsCheckingInterval",
+  ] as const) {
+    const value = options?.[name];
+    if (value !== undefined && (!Number.isInteger(value) || value <= 0)) {
+      return new RangeError(`${name} must be a positive integer`);
+    }
+  }
+  return undefined;
 }
 
 function isHttp2(res: NodeResponse): res is Http2ServerResponse {

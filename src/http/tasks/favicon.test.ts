@@ -65,4 +65,26 @@ describe("Favicon", () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it("keeps HEAD ahead of a later catch-all HEAD route", async () => {
+    const root = await mkdtemp(join(tmpdir(), "huuma-route-favicon-"));
+    try {
+      const path = join(root, "favicon.ico");
+      await writeFile(path, ICON);
+      const app = new App();
+      Favicon(path, app);
+      app.head("/*", () => new Response(null, { status: 404 }));
+
+      const response = await app.handle(
+        new Request("http://localhost/favicon.ico", { method: "HEAD" }),
+      );
+      expect(response.status).toBe(200);
+      expect(response.headers.get("Content-Type")).toBe(
+        "image/vnd.microsoft.icon",
+      );
+      expect(response.body).toBeNull();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

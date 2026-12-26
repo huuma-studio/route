@@ -64,7 +64,7 @@ async function withEnvironment(
 async function beforeFileHandle(
   file: string,
   method: "read" | "createReadStream",
-  before: () => void,
+  before: (handle: FileHandle) => void,
   fn: () => Promise<void>,
 ): Promise<void> {
   const handle = await open(file);
@@ -76,7 +76,7 @@ async function beforeFileHandle(
 
   const original = prototype[method];
   prototype[method] = function (this: FileHandle, ...args: unknown[]) {
-    before();
+    before(this);
     return original.apply(this, args);
   };
   try {
@@ -127,7 +127,7 @@ function get(app: App, path: string, init?: RequestInit): Promise<Response> {
 }
 
 describe("loadStaticFiles", () => {
-  it("registers files in nested directories", async () => {
+  it("registers and streams files in nested directories by default", async () => {
     await withFixture(async (directory) => {
       const app = await loadStaticFiles(new App(), { directory });
       const streamed = await countStreamedFiles(directory, async () => {
@@ -137,7 +137,7 @@ describe("loadStaticFiles", () => {
           expect(await response.text()).toEqual(content);
         }
       });
-      expect(streamed).toEqual(0);
+      expect(streamed).toEqual(Object.keys(FILES).length);
     });
   });
 
@@ -151,12 +151,135 @@ describe("loadStaticFiles", () => {
     });
   });
 
-  it("sets the content type from the file extension", async () => {
+  describe("hidden files", () => {
+    const HIDDEN: Record<string, string> = {
+      ".env": "SECRET=1",
+      ".git/config": "[core]",
+      "css/.cache": "cached",
+      "css/.private/key.txt": "key",
+      ".well-known/security.txt": "Contact: mailto:security@example.com",
+      ".well-known/.hidden": "hidden",
+    };
+
+    async function withHiddenFiles(
+      fn: (directory: string) => Promise<void>,
+    ): Promise<void> {
+      await withFixture(async (directory) => {
+        for (const [path, content] of Object.entries(HIDDEN)) {
+          const file = join(directory, path);
+          await mkdir(join(file, ".."), { recursive: true });
+          await writeFile(file, content);
+        }
+        await fn(directory);
+      });
+    }
+
+    it("skips files and directories whose names start with a dot", async () => {
+      await withHiddenFiles(async (directory) => {
+        const app = await loadStaticFiles(new App(), { directory });
+        for (const path of [
+          "/.env",
+          "/.git/config",
+          "/css/.cache",
+          "/css/.private/key.txt",
+          "/.well-known/.hidden",
+        ]) {
+          const response = await get(app, path);
+          await response.body?.cancel();
+          expect(response.status, path).toEqual(404);
+        }
+        expect((await get(app, "/css/app.css")).status).toEqual(200);
+      });
+    });
+
+    it("serves .well-known", async () => {
+      await withHiddenFiles(async (directory) => {
+        const app = await loadStaticFiles(new App(), { directory });
+        const response = await get(app, "/.well-known/security.txt");
+        expect(response.status).toEqual(200);
+        expect(await response.text()).toEqual(
+          HIDDEN[".well-known/security.txt"],
+        );
+      });
+    });
+
+    it("skips a hidden path option", async () => {
+      await withHiddenFiles(async (directory) => {
+        for (const [path, file] of [
+          [".git", "/.git/config"],
+          ["css/.private", "/css/.private/key.txt"],
+        ]) {
+          const app = await loadStaticFiles(new App(), { directory, path });
+          const response = await get(app, file);
+          await response.body?.cancel();
+          expect(response.status, path).toEqual(404);
+        }
+      });
+    });
+
+    it("serves a hidden path option with dotfiles: true", async () => {
+      await withHiddenFiles(async (directory) => {
+        const app = await loadStaticFiles(new App(), {
+          directory,
+          path: "css/.private",
+          dotfiles: true,
+        });
+        const response = await get(app, "/css/.private/key.txt");
+        expect(response.status).toEqual(200);
+        expect(await response.text()).toEqual("key");
+      });
+    });
+
+    it("serves .well-known as the path option", async () => {
+      await withHiddenFiles(async (directory) => {
+        const app = await loadStaticFiles(new App(), {
+          directory,
+          path: ".well-known",
+        });
+        const served = await get(app, "/.well-known/security.txt");
+        expect(served.status).toEqual(200);
+        expect(await served.text()).toEqual(HIDDEN[".well-known/security.txt"]);
+        const hidden = await get(app, "/.well-known/.hidden");
+        await hidden.body?.cancel();
+        expect(hidden.status).toEqual(404);
+      });
+    });
+
+    it("serves hidden files with dotfiles: true", async () => {
+      await withHiddenFiles(async (directory) => {
+        const app = await loadStaticFiles(new App(), {
+          directory,
+          dotfiles: true,
+        });
+        for (const [path, content] of Object.entries(HIDDEN)) {
+          const response = await get(app, `/${path}`);
+          expect(response.status, path).toEqual(200);
+          expect(await response.text()).toEqual(content);
+        }
+      });
+    });
+  });
+
+  it("sets the content type from the file extension and X-Content-Type-Options: nosniff", async () => {
     await withFixture(async (directory) => {
+      await writeFile(join(directory, "UPPER.HTML"), "<h1>Upper</h1>");
+      await writeFile(join(directory, "unknown.unknownext"), "raw");
       const app = await loadStaticFiles(new App(), { directory });
       const html = await get(app, "/index.html");
       await html.body?.cancel();
       expect(html.headers.get("Content-Type") ?? "").toMatch(/^text\/html/);
+      expect(html.headers.get("X-Content-Type-Options")).toEqual("nosniff");
+
+      const upper = await get(app, "/UPPER.HTML");
+      await upper.body?.cancel();
+      expect(upper.headers.get("Content-Type") ?? "").toMatch(/^text\/html/);
+
+      const unknown = await get(app, "/unknown.unknownext");
+      await unknown.body?.cancel();
+      expect(unknown.headers.get("Content-Type")).toEqual(
+        "application/octet-stream",
+      );
+
       const css = await get(app, "/css/app.css");
       await css.body?.cancel();
       expect(css.headers.get("Content-Type") ?? "").toMatch(/^text\/css/);
@@ -176,6 +299,69 @@ describe("loadStaticFiles", () => {
         }
       });
       expect(streamed).toEqual(Object.keys(FILES).length);
+    });
+  });
+
+  it("buffers files when response streaming is explicitly disabled", async () => {
+    await withFixture(async (directory) => {
+      const app = await loadStaticFiles(new App(), {
+        directory,
+        enableResponseStreaming: false,
+      });
+      const streamed = await countStreamedFiles(directory, async () => {
+        for (const [path, content] of Object.entries(FILES)) {
+          const response = await get(app, `/${path}`);
+          expect(await response.text()).toEqual(content);
+        }
+      });
+      expect(streamed).toBe(0);
+    });
+  });
+
+  it("streams large files without buffering and closes them on cancellation", async () => {
+    await withFixture(async (directory) => {
+      const file = join(directory, "large.bin");
+      const size = 32 * 1024 * 1024;
+      const fixture = await open(file, "w");
+      await fixture.truncate(size);
+      await fixture.close();
+      const app = registerStaticFiles(new App(), {
+        directory,
+        path: "large.bin",
+      });
+      let opened: FileHandle | undefined;
+      let bufferedReads = 0;
+      await beforeFileHandle(
+        file,
+        "createReadStream",
+        (handle) => {
+          opened = handle;
+        },
+        async () => {
+          await beforeFileHandle(
+            file,
+            "read",
+            () => bufferedReads++,
+            async () => {
+              const response = await get(app, "/large.bin");
+              const reader = response.body!.getReader();
+              try {
+                expect(response.headers.get("Content-Length")).toBe(
+                  String(size),
+                );
+                expect(opened).toBeDefined();
+                expect(bufferedReads).toBe(0);
+                const chunk = await reader.read();
+                expect(chunk.done).toBe(false);
+                expect(chunk.value!.byteLength).toBeLessThan(size);
+              } finally {
+                await reader.cancel();
+              }
+              await vi.waitFor(() => expect(opened?.fd).toBe(-1));
+            },
+          );
+        },
+      );
     });
   });
 
@@ -307,6 +493,73 @@ describe("loadStaticFiles symlinks and errors", () => {
     });
   });
 
+  it("rejects path traversal in loadStaticFiles and registerStaticFiles", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await withFixture(async (directory) => {
+        await writeFile(join(directory, "..", "secret.txt"), "TOP_SECRET");
+        const app = await loadStaticFiles(new App(), {
+          directory,
+          path: "..",
+        });
+        const response = await get(app, "/../secret.txt");
+        await response.body?.cancel();
+        expect(response.status).toEqual(404);
+
+        expect(() =>
+          registerStaticFiles(new App(), {
+            directory,
+            path: "../secret.txt",
+          }),
+        ).toThrow(RangeError);
+      });
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("skips symlinks resolving outside the static root or to hidden files", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await withFixture(async (directory) => {
+        const outside = join(directory, "..", "outside");
+        await mkdir(outside, { recursive: true });
+        await writeFile(join(outside, "secret.txt"), "OUTSIDE");
+        await writeFile(join(directory, ".env"), "SECRET=1");
+
+        await symlink(
+          join(outside, "secret.txt"),
+          join(directory, "escape-file.txt"),
+        );
+        await symlink(outside, join(directory, "escape-dir"));
+        await symlink(join(directory, ".env"), join(directory, "config.txt"));
+
+        const app = await loadStaticFiles(new App(), { directory });
+        for (const path of [
+          "/escape-file.txt",
+          "/escape-dir/secret.txt",
+          "/config.txt",
+        ]) {
+          const response = await get(app, path);
+          await response.body?.cancel();
+          expect(response.status, path).toEqual(404);
+        }
+
+        // Replacing a registered file with an outside symlink is also blocked at serve time.
+        await rm(join(directory, "index.html"));
+        await symlink(
+          join(outside, "secret.txt"),
+          join(directory, "index.html"),
+        );
+        const swapped = await get(app, "/index.html");
+        await swapped.body?.cancel();
+        expect(swapped.status).toEqual(404);
+      });
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it("stops at symlink loops and broken symlinks", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
@@ -345,7 +598,7 @@ describe("loadStaticFiles symlinks and errors", () => {
 describe("static file responses", () => {
   async function withApp(
     fn: (app: App, directory: string) => Promise<void>,
-    streaming = false,
+    streaming?: boolean,
   ) {
     await withFixture(async (directory) => {
       await writeFile(join(directory, "digits.txt"), "0123456789");
@@ -367,12 +620,22 @@ describe("static file responses", () => {
     });
   });
 
+  it("keeps HEAD ahead of a later catch-all HEAD route", async () => {
+    await withApp(async (app) => {
+      app.head("/*", () => new Response(null, { status: 404 }));
+      const response = await get(app, "/digits.txt", { method: "HEAD" });
+      expect(response.status).toEqual(200);
+      expect(response.headers.get("Content-Length")).toEqual("10");
+      expect(response.body).toBeNull();
+    });
+  });
+
   it("answers 304 for a matching ETag", async () => {
     await withApp(async (app) => {
       const first = await get(app, "/digits.txt");
       await first.body?.cancel();
       const etag = first.headers.get("ETag")!;
-      expect(etag).toMatch(/^"[\w-]{27}"$/);
+      expect(etag).toMatch(/^"[\w-]{43}"$/);
 
       for (const ifNoneMatch of [etag, `W/${etag}`, `"other", ${etag}`, "*"]) {
         const response = await get(app, "/digits.txt", {
@@ -464,16 +727,21 @@ describe("static file responses", () => {
         },
       );
       expect(reads).toEqual(0);
-      expect(etag).toMatch(/^"[0-9a-f]+(-[0-9a-f]+){4}"$/);
+      // Hashed metadata ETag (SHA-256 base64url) rather than raw dev/inode values.
+      expect(etag).toMatch(/^"[\w-]{43}"$/);
 
       const cached = await get(app, "/large.bin", {
         headers: { "If-None-Match": etag },
       });
       expect(cached.status).toEqual(304);
 
-      // Unhashed files are checked while they are read, too.
+      // Unhashed files are checked while they are buffered, too.
+      const bufferedApp = await loadStaticFiles(new App(), {
+        directory,
+        enableResponseStreaming: false,
+      });
       await withShrinkingFile(file, "read", 1, async () => {
-        const response = await get(app, "/large.bin");
+        const response = await get(bufferedApp, "/large.bin");
         expect(response.headers.get("Content-Length")).toEqual(
           String(size - 1),
         );
