@@ -239,3 +239,44 @@ describe("Logger colors", () => {
     expect(await line()).not.toContain("\x1b[");
   });
 });
+
+describe("Logger sanitization", () => {
+  it("escapes ANSI escape sequences and carriage returns in messages", async () => {
+    const { logger } = await load();
+    process.env.NO_COLOR = "1";
+    const sink = vi.spyOn(console, "info").mockImplementation(() => {});
+    try {
+      logger.info(
+        "CTX\nFAKE",
+        "hello\x1b[31mred\rforged\x00\u2028ok",
+        "APP\r\nNAME",
+      );
+      const output = String(sink.mock.calls[0][0]);
+      expect(output).not.toContain("\x1b");
+      expect(output).not.toContain("\r");
+      expect(output).not.toContain("\x00");
+      expect(output).not.toContain("\u2028");
+      expect(output).toContain("APP\\r\\nNAME CTX\\nFAKE");
+      expect(output).toContain("hello\\x1b[31mred\\rforged\\x00\\u2028ok");
+    } finally {
+      sink.mockRestore();
+      delete process.env.NO_COLOR;
+    }
+  });
+
+  it("preserves intentional newlines in multi-line messages while sanitizeLogValue escapes them", async () => {
+    const { logger } = await load();
+    process.env.NO_COLOR = "1";
+    const sink = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      logger.error("ERR", "line 1\nline 2");
+      expect(String(sink.mock.calls[0][0])).toContain("line 1\nline 2");
+      expect(logger.sanitizeLogValue("a\nb\rc\td\x1be")).toBe(
+        "a\\nb\\rc\\td\\x1be",
+      );
+    } finally {
+      sink.mockRestore();
+      delete process.env.NO_COLOR;
+    }
+  });
+});

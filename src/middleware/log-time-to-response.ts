@@ -1,5 +1,5 @@
 import type { RequestContext } from "../http/request.ts";
-import { info as log } from "../utils/logger.ts";
+import { info as log, sanitizeLogValue } from "../utils/logger.ts";
 import type { Next } from "./middleware.ts";
 
 export async function logTimeToResponse(
@@ -16,7 +16,7 @@ export async function logTimeToResponse(
   const { pathname } = new URL(ctx.request.url);
   log(
     "REQUEST",
-    `${ctx.request.method} ${pathname} ${response.status} took ${
+    `${sanitizeLogValue(ctx.request.method)} ${sanitizeLogValue(pathname)} ${response.status} took ${
       stopTime - startTime
     }ms`,
   );
