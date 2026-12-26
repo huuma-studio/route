@@ -393,6 +393,28 @@ describe("serve request and response handling", () => {
     );
   });
 
+  it("enforces short headersTimeout promptly without waiting for Node's 30s sweep", async () => {
+    const base = await start(echoUrl, { headersTimeout: 150 });
+    const { hostname, port } = new URL(base);
+    const startedAt = Date.now();
+    const raw = await new Promise<string>((resolve, reject) => {
+      const socket = connectNet(Number(port), hostname, () => {
+        // Send incomplete headers so Node waits for the rest until headersTimeout.
+        socket.write("GET / HTTP/1.1\r\nHost: x\r\n");
+      });
+      let data = "";
+      socket.setEncoding("utf8");
+      socket.on("data", (chunk) => (data += chunk));
+      socket.once("close", () => resolve(data));
+      socket.once("error", (err) => {
+        if ((err as NodeJS.ErrnoException).code === "ECONNRESET") resolve(data);
+        else reject(err);
+      });
+    });
+    assert.ok(Date.now() - startedAt < 2_000);
+    assert.match(raw, /^HTTP\/1\.1 408 /);
+  });
+
   it("rejects invalid timeout or header size options", async () => {
     await assert.rejects(
       serve(new App(), { port: 0, hostname: "127.0.0.1", headersTimeout: -1 }),
@@ -400,6 +422,14 @@ describe("serve request and response handling", () => {
     );
     await assert.rejects(
       serve(new App(), { port: 0, hostname: "127.0.0.1", maxHeaderSize: 0 }),
+      RangeError,
+    );
+    await assert.rejects(
+      serve(new App(), {
+        port: 0,
+        hostname: "127.0.0.1",
+        connectionsCheckingInterval: 0,
+      }),
       RangeError,
     );
   });
@@ -478,6 +508,11 @@ describe("toRequest", () => {
     assert.equal(url("http, https", 1), "https://example.com/a");
     assert.equal(url("http, https, http", 2), "https://example.com/a");
     assert.equal(url("https", 0), "http://example.com/a");
+    // Blank entries do not shift hop positions, and too few entries fall back
+    // to the socket rather than clamping onto an untrusted entry.
+    assert.equal(url(", https", true), "http://example.com/a");
+    assert.equal(url("https, ", 1), "http://example.com/a");
+    assert.equal(url("https", 2), "http://example.com/a");
     // Unknown values and untrusted headers fall back to the socket.
     assert.equal(url("javascript"), "http://example.com/a");
     assert.equal(url("https", false), "http://example.com/a");

@@ -41,6 +41,12 @@ export type ServeOptions = {
   requestTimeout?: number;
   /** Idle keep-alive timeout in milliseconds before closing a socket. */
   keepAliveTimeout?: number;
+  /**
+   * Interval in milliseconds at which Node checks `headersTimeout` and
+   * `requestTimeout`. Defaults to Node's 30_000 ms, or half the shortest
+   * positive `headersTimeout` / `requestTimeout` when smaller.
+   */
+  connectionsCheckingInterval?: number;
   /** Maximum length of request headers in bytes. */
   maxHeaderSize?: number;
 } & ToRequestOptions;
@@ -146,10 +152,39 @@ export function serve(
   const validationError = validateServerOptions(options);
   if (validationError) return Promise.reject(validationError);
 
+  const shortestTimeout = [
+    options?.headersTimeout,
+    options?.requestTimeout,
+  ].filter((value): value is number => value !== undefined && value > 0);
+  // Node checks headersTimeout and requestTimeout on a periodic sweep whose
+  // default interval is 30s; shorten it automatically for tighter timeouts.
+  const connectionsCheckingInterval =
+    options?.connectionsCheckingInterval ??
+    (shortestTimeout.length
+      ? Math.min(
+          30_000,
+          Math.max(1, Math.floor(Math.min(...shortestTimeout) / 2)),
+        )
+      : undefined);
+
   const server = createServer(
-    options?.maxHeaderSize !== undefined
-      ? { maxHeaderSize: options.maxHeaderSize }
-      : {},
+    {
+      ...(options?.maxHeaderSize !== undefined
+        ? { maxHeaderSize: options.maxHeaderSize }
+        : {}),
+      ...(options?.headersTimeout !== undefined
+        ? { headersTimeout: options.headersTimeout }
+        : {}),
+      ...(options?.requestTimeout !== undefined
+        ? { requestTimeout: options.requestTimeout }
+        : {}),
+      ...(options?.keepAliveTimeout !== undefined
+        ? { keepAliveTimeout: options.keepAliveTimeout }
+        : {}),
+      ...(connectionsCheckingInterval !== undefined
+        ? { connectionsCheckingInterval }
+        : {}),
+    },
     (req, res) => {
       void respond(handler, req, res, {
         trustProxy: options?.trustProxy,
@@ -157,15 +192,6 @@ export function serve(
       });
     },
   );
-  if (options?.headersTimeout !== undefined) {
-    server.headersTimeout = options.headersTimeout;
-  }
-  if (options?.requestTimeout !== undefined) {
-    server.requestTimeout = options.requestTimeout;
-  }
-  if (options?.keepAliveTimeout !== undefined) {
-    server.keepAliveTimeout = options.keepAliveTimeout;
-  }
 
   // Open connections, to tell at the deadline whether any are left to close.
   const sockets = new Set<Socket>();
@@ -445,17 +471,14 @@ function forwardedProto(
   const header = req.headers["x-forwarded-proto"];
   const raw = Array.isArray(header) ? header.join(",") : header;
   if (!raw) return undefined;
-  const values = raw
-    .split(",")
-    .map((part) => part.trim().toLowerCase())
-    .filter(Boolean);
-  if (!values.length) return undefined;
+  // Keep blank entries intact so empty commas never shift hop indices.
+  const values = raw.split(",").map((part) => part.trim().toLowerCase());
   // `true` reads the leftmost value (assuming the edge proxy strips client
-  // headers); a hop count `n` reads the n-th proxy from the right.
-  const value =
-    trustProxy === true
-      ? values[0]
-      : values[Math.max(0, values.length - trustProxy)];
+  // headers); a hop count `n` reads the n-th proxy from the right, falling
+  // back to the socket if fewer than `n` entries were forwarded.
+  const index = trustProxy === true ? 0 : values.length - trustProxy;
+  if (index < 0) return undefined;
+  const value = values[index];
   return value === "http" || value === "https" ? value : undefined;
 }
 
@@ -488,11 +511,14 @@ function validateServerOptions(
       return new RangeError(`${name} must be a non-negative integer`);
     }
   }
-  if (
-    options?.maxHeaderSize !== undefined &&
-    (!Number.isInteger(options.maxHeaderSize) || options.maxHeaderSize <= 0)
-  ) {
-    return new RangeError("maxHeaderSize must be a positive integer");
+  for (const name of [
+    "maxHeaderSize",
+    "connectionsCheckingInterval",
+  ] as const) {
+    const value = options?.[name];
+    if (value !== undefined && (!Number.isInteger(value) || value <= 0)) {
+      return new RangeError(`${name} must be a positive integer`);
+    }
   }
   return undefined;
 }
