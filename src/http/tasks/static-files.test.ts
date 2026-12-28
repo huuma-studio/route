@@ -620,6 +620,16 @@ describe("static file responses", () => {
     });
   });
 
+  it("keeps HEAD ahead of a later catch-all HEAD route", async () => {
+    await withApp(async (app) => {
+      app.head("/*", () => new Response(null, { status: 404 }));
+      const response = await get(app, "/digits.txt", { method: "HEAD" });
+      expect(response.status).toEqual(200);
+      expect(response.headers.get("Content-Length")).toEqual("10");
+      expect(response.body).toBeNull();
+    });
+  });
+
   it("answers 304 for a matching ETag", async () => {
     await withApp(async (app) => {
       const first = await get(app, "/digits.txt");

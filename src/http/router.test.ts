@@ -6,8 +6,9 @@ import {
   it,
   vi,
 } from "vite-plus/test";
-import { App } from "../app.ts";
+import { App, type AppContext } from "../app.ts";
 import { NotFoundException } from "./exceptions/not-found-exception.ts";
+import type { Route } from "./route.ts";
 
 function app() {
   const app = new App();
@@ -50,6 +51,140 @@ describe("Router", () => {
 
   it("answers an unknown path with 404", async () => {
     expect((await app()(request("/nope"))).status).toBe(404);
+  });
+
+  describe("exact paths", () => {
+    it("keeps registration order between patterns and exact paths", async () => {
+      const app = new App();
+      app.get("/a/:id", () => new Response("pattern"));
+      app.get("/a/me", () => new Response("exact"));
+      app.get("/b/me", () => new Response("exact"));
+      app.get("/b/:id", () => new Response("pattern"));
+      const handle = app.init();
+
+      expect(await (await handle(request("/a/me"))).text()).toBe("pattern");
+      expect(await (await handle(request("/b/me"))).text()).toBe("exact");
+      expect(await (await handle(request("/b/1"))).text()).toBe("pattern");
+    });
+
+    it("matches escaped and encoded paths", async () => {
+      const app = new App();
+      app.get("/a\\:b", () => new Response("colon"));
+      app.get("/a b/ä", () => new Response("encoded"));
+      const handle = app.init();
+
+      expect(await (await handle(request("/a:b"))).text()).toBe("colon");
+      expect(await (await handle(request("/a%20b/%C3%A4"))).text()).toBe(
+        "encoded",
+      );
+    });
+
+    it("finds routes added or grouped after the first request", async () => {
+      const app = new App();
+      app.get("/", () => new Response("root"));
+      expect((await app.fetch(request("/"))).status).toBe(200);
+
+      const route = app.get("/late", () => new Response("late"));
+      expect(await (await app.fetch(request("/late"))).text()).toBe("late");
+
+      app.group("/api", [route]);
+      expect((await app.fetch(request("/late"))).status).toBe(404);
+      expect(await (await app.fetch(request("/api/late"))).text()).toBe("late");
+    });
+
+    it("lists the allowed methods in registration order", async () => {
+      const app = new App();
+      app.get("/users/:id", () => new Response());
+      app.put("/users/me", () => new Response());
+      app.delete("/users/:id", () => new Response());
+      const response = await app.init()(request("/users/me", "POST"));
+      expect(response.headers.get("allow")).toBe("GET, PUT, DELETE, HEAD");
+    });
+
+    it("doesn't match exact paths one by one", async () => {
+      const app = new App();
+      for (let i = 0; i < 100; i++)
+        app.get(`/files/${i}.js`, () => new Response());
+      app.get("/users/:id", () => new Response("user"));
+      const handle = app.init();
+      await handle(request("/files/0.js"));
+
+      const exec = vi.spyOn(URLPattern.prototype, "exec");
+      const test = vi.spyOn(URLPattern.prototype, "test");
+      expect((await handle(request("/files/99.js"))).status).toBe(200);
+      expect((await handle(request("/users/1"))).status).toBe(200);
+      expect((await handle(request("/nope"))).status).toBe(404);
+      // The one pattern, for /users/1 and twice for /nope (match and Allow).
+      expect(exec.mock.calls.length + test.mock.calls.length).toBe(3);
+    });
+
+    it("keeps case-insensitive patterns in pattern matching", async () => {
+      const app = new App();
+      const route = app.get("/hello", () => new Response("hello"));
+      route.path = new URLPattern({ pathname: "/hello" }, { ignoreCase: true });
+      const handle = app.init();
+
+      expect(await (await handle(request("/HELLO"))).text()).toBe("hello");
+      const head = await handle(request("/HELLO", "HEAD"));
+      expect(head.status).toBe(200);
+      expect(head.body).toBeNull();
+      const post = await handle(request("/HELLO", "POST"));
+      expect(post.status).toBe(405);
+      expect(post.headers.get("allow")).toBe("GET, HEAD");
+    });
+
+    it("keeps the path and method of a route plain properties", () => {
+      const handler = () => new Response();
+      const route = new App().get("/users", handler);
+
+      expect(Object.keys(route)).toEqual([
+        "path",
+        "method",
+        "handler",
+        "chain",
+      ]);
+      expect(Object.assign({}, route).path.pathname).toBe("/users");
+      expect(new Proxy(route, {}).path.pathname).toBe("/users");
+      // Type-checks only while `Route` has no private members.
+      const shaped: Route<AppContext> = {
+        path: new URLPattern({ pathname: "/shaped" }),
+        method: "GET",
+        handler,
+        chain: [],
+        middleware: () => shaped,
+        use: () => shaped,
+      };
+      expect(shaped.path.pathname).toBe("/shaped");
+    });
+
+    it("follows a changed method", async () => {
+      const app = new App();
+      const route = app.get("/users", () => new Response("users"));
+      expect((await app.fetch(request("/users"))).status).toBe(200);
+      route.method = "POST";
+      expect((await app.fetch(request("/users"))).status).toBe(405);
+      expect((await app.fetch(request("/users", "POST"))).status).toBe(200);
+    });
+
+    it("does not rebuild another app's index when routes change", async () => {
+      const appA = new App();
+      for (let i = 0; i < 10; i++) {
+        appA.get(`/a/${i}`, () => new Response(`a-${i}`));
+      }
+      const handleA = appA.init();
+      expect((await handleA(request("/a/0"))).status).toBe(200);
+
+      const test = vi.spyOn(URLPattern.prototype, "test");
+
+      const appB = new App();
+      const routeB = appB.get("/b", () => new Response("b"));
+      appB.group("/v1", [routeB]);
+      routeB.path = new URLPattern({ pathname: "/v2/b" });
+
+      test.mockClear();
+      expect(await (await handleA(request("/a/9"))).text()).toBe("a-9");
+      expect(test).not.toHaveBeenCalled();
+    });
   });
 
   describe("path parameters", () => {
