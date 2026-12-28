@@ -1,5 +1,6 @@
 import type { AppContext } from "../app.ts";
 import type { ProtocolConnectionInfo, ProtocolPlatform } from "../protocol.ts";
+import { formatError } from "../utils/format-error.ts";
 import { error } from "../utils/logger.ts";
 import { BadRequestException } from "./exceptions/bad-request-exception.ts";
 import type { HttpMethod } from "./http-method.ts";
@@ -96,12 +97,7 @@ export class RequestContext<
       return;
     }
     promise.catch((reason: unknown) => {
-      error(
-        "WAIT UNTIL",
-        reason instanceof Error
-          ? (reason.stack ?? reason.message)
-          : String(reason),
-      );
+      error("WAIT UNTIL", formatError(reason));
     });
   };
 
@@ -133,12 +129,36 @@ export function method(request: Request): HttpMethod {
   return request.method as HttpMethod;
 }
 
-export function getSearchParams(request: Request): SearchParams {
+const DEFAULT_MAX_SEARCH_PARAMS = 10_000;
+
+export interface SearchParamsOptions {
+  /** Maximum number of query parameter entries accepted. Default: 10_000. */
+  maxParams?: number;
+}
+
+export function getSearchParams(
+  request: Request,
+  options?: SearchParamsOptions,
+): SearchParams {
+  const maxParams = options?.maxParams ?? DEFAULT_MAX_SEARCH_PARAMS;
+  if (
+    typeof maxParams !== "number" ||
+    Number.isNaN(maxParams) ||
+    maxParams < 0
+  ) {
+    throw new RangeError("maxParams must be a non-negative number");
+  }
   const searchParams = new URLSearchParams(new URL(request.url).search);
   // Query names are untrusted, including `__proto__` and `constructor`.
   const searchEntries: SearchParams = Object.create(null);
 
+  let count = 0;
   for (const [key, value] of searchParams) {
+    if (++count > maxParams) {
+      throw new BadRequestException(
+        `Too many query parameters (max ${maxParams})`,
+      );
+    }
     const previous = Object.hasOwn(searchEntries, key)
       ? searchEntries[key]
       : undefined;

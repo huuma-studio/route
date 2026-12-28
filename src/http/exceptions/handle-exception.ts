@@ -1,6 +1,7 @@
 import { HttpException } from "./http-exception.ts";
 import { HttpStatus } from "../http-status.ts";
 import { isProd } from "../../utils/environment.ts";
+import { formatError } from "../../utils/format-error.ts";
 import {
   debug,
   error as logError,
@@ -59,9 +60,7 @@ function logException(error: unknown, status: HttpStatus): void {
 
 function describe(error: unknown, withStack: boolean, depth = 0): string {
   if (!(error instanceof Error)) return sanitizeLogValue(String(error));
-  const text = withStack
-    ? (error.stack ?? sanitizeLogValue(error.message))
-    : sanitizeLogValue(error.message);
+  const text = withStack ? formatError(error) : sanitizeLogValue(error.message);
   // Guards against cause cycles.
   if (error.cause === undefined || depth >= 5) return text;
   return `${text}\nCaused by: ${describe(error.cause, withStack, depth + 1)}`;

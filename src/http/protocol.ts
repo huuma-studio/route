@@ -15,6 +15,7 @@ import { Router } from "./router.ts";
 import { handleException } from "./exceptions/handle-exception.ts";
 import { RequestContext } from "./request.ts";
 import type { AppContext } from "../app.ts";
+import { formatError } from "../utils/format-error.ts";
 import { error as logError } from "../utils/logger.ts";
 
 export interface HttpProtocolOptions {
@@ -113,10 +114,7 @@ export class HttpProtocol<T extends AppContext> implements Protocol<T> {
           // Startup is required for serving requests; request hooks remain
           // best-effort so a failed observer doesn't stop later listeners.
           if (name === HookType.APPLICATION_INIT) throw e;
-          logError(
-            `HOOK ${name}`,
-            e instanceof Error ? (e.stack ?? e.message) : String(e),
-          );
+          logError(`HOOK ${name}`, formatError(e));
         }
       }
     }
