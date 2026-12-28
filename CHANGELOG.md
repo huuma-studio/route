@@ -2,6 +2,26 @@
 
 All notable changes to `@huuma/route` are listed here, starting with 0.3.2. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.4] - 2026-12-28
+
+### Added
+
+- `securityHeaders()` middleware (`@huuma/route/middleware/security-headers`), which sets `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy` and, on HTTPS, `Strict-Transport-Security` on responses, including error responses, without overwriting headers a route sets. `Content-Security-Policy`, `Permissions-Policy` and `Cross-Origin-Opener-Policy` are optional. ([#44](https://github.com/huuma-studio/route/pull/44))
+- `csrf()` middleware (`@huuma/route/middleware/csrf`), which answers cross-site `POST`, `PUT`, `PATCH` and `DELETE` requests with 403, based on `Sec-Fetch-Site` and `Origin`. `trustedOrigins` allows other origins. ([#44](https://github.com/huuma-studio/route/pull/44))
+- `maxParams` option for `getSearchParams()`. ([#43](https://github.com/huuma-studio/route/pull/43))
+
+### Changed
+
+- Routes without parameters or wildcards are looked up by path instead of matched one by one, so apps with many routes or static files answer faster. The first registered route still wins. ([#29](https://github.com/huuma-studio/route/pull/29))
+- Query parameters are parsed when `ctx.search` is first read. Reading it answers 400 for a request with more than 10,000 of them. ([#43](https://github.com/huuma-studio/route/pull/43))
+- Newlines in the messages of logged server errors are escaped, so a multi-line message takes one line. ([#48](https://github.com/huuma-studio/route/pull/48))
+
+### Fixed
+
+- `bodyParser()` no longer uses many times `maxBodySize` of memory for a body sent in tiny chunks. ([#46](https://github.com/huuma-studio/route/pull/46))
+- The Node adapter cancels the response body when the client disconnects before the response starts, instead of leaving file handles open and logging an error. On HTTP/2, `writeResponse()` no longer hangs then. ([#47](https://github.com/huuma-studio/route/pull/47))
+- Untrusted input in the message of a server error can't forge log lines through the logged stack. ([#48](https://github.com/huuma-studio/route/pull/48))
+
 ## [0.3.3] - 2026-12-27
 
 ### Breaking
@@ -66,5 +86,6 @@ All notable changes to `@huuma/route` are listed here, starting with 0.3.2. The 
 - The body parser accepts `Content-Type` parameters and answers malformed bodies with 400. ([#9](https://github.com/huuma-studio/route/pull/9))
 - `redirectToWithoutSlash` keeps the query string. ([#10](https://github.com/huuma-studio/route/pull/10))
 
+[0.3.4]: https://jsr.io/@huuma/route@0.3.4
 [0.3.3]: https://jsr.io/@huuma/route@0.3.3
 [0.3.2]: https://jsr.io/@huuma/route@0.3.2
