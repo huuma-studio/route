@@ -412,10 +412,10 @@ export function toRequest(
  * Writes a web `Response` to a Node response, streaming its body. Each
  * cookie gets its own `Set-Cookie` header.
  *
- * Resolves once the body is written, or when the client goes away while it
- * streams. Rejects with the body's error if the body fails while streaming;
- * the headers were sent by then, so destroy `res` to end the truncated
- * response.
+ * Resolves once the body is written, or when the client goes away before or
+ * while it streams. Rejects with the body's error if the body fails while
+ * streaming; the headers were sent by then, so destroy `res` to end the
+ * truncated response.
  *
  * @throws {TypeError} For a network error response (`Response.error()`),
  * before anything is written, so you can still send an error response.
@@ -428,6 +428,12 @@ export async function writeResponse(
     throw new TypeError("The fetch handler returned a network error response");
   }
   const http2 = isHttp2(res);
+  if (http2 ? res.stream.destroyed : res.destroyed) {
+    // The client is already gone. A pipeline to a closed response doesn't
+    // cancel the body, so release what it holds here, such as a file handle.
+    await response.body?.cancel().catch(() => {});
+    return;
+  }
   const headers: Record<string, string | string[]> = {};
   response.headers.forEach((value, name) => {
     if (name === "set-cookie" || (http2 && HTTP1_ONLY_HEADERS.has(name))) {

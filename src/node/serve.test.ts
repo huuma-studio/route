@@ -247,6 +247,38 @@ describe("serve", () => {
     await cancelled;
   });
 
+  it("cancels the body without logging when the client is gone before the response", async () => {
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      let markCancelled!: () => void;
+      const cancelled = new Promise<void>((resolve) => {
+        markCancelled = resolve;
+      });
+      let client!: ReturnType<typeof httpRequest>;
+      const base = await start({
+        async fetch(request) {
+          const aborted = new Promise((resolve) =>
+            request.signal.addEventListener("abort", resolve),
+          );
+          client.destroy();
+          await aborted;
+          return new Response(new ReadableStream({ cancel: markCancelled }));
+        },
+      });
+      client = httpRequest(base);
+      client.on("error", () => {});
+      client.end();
+
+      // Resolves only when the adapter releases the body; otherwise the test
+      // times out.
+      await cancelled;
+      await server?.shutdown();
+      assert.equal(logged.mock.calls.length, 0);
+    } finally {
+      logged.mockRestore();
+    }
+  });
+
   it("keeps a path that starts with // instead of reading it as a host", async () => {
     const base = await start(echoUrl);
     const { host } = new URL(base);
@@ -761,6 +793,32 @@ describe("HTTP/2", () => {
     } finally {
       client.close();
     }
+  });
+
+  it("cancels the body when the client is gone before the response", async () => {
+    let markCancelled!: () => void;
+    const cancelled = new Promise<void>((resolve) => {
+      markCancelled = resolve;
+    });
+    let settled!: Promise<string>;
+    const http2 = createHttp2Server((_req, res) => {
+      res.once("close", () => {
+        const body = new ReadableStream({ cancel: markCancelled });
+        settled = writeResponse(new Response(body), res).then(
+          () => "resolved",
+          (error: Error) => error.message,
+        );
+      });
+      client.destroy();
+    });
+    await new Promise<void>((resolve) => http2.listen(0, "127.0.0.1", resolve));
+    servers.push(http2);
+    const { port } = http2.address() as { port: number };
+    const client = connectHttp2(`http://127.0.0.1:${port}`);
+    client.on("error", () => {});
+    client.request({ ":path": "/" }).on("error", () => {});
+    await cancelled;
+    assert.equal(await settled, "resolved");
   });
 
   for (const how of ["closes its stream", "drops the connection"]) {
