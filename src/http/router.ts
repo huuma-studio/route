@@ -14,7 +14,7 @@ import {
   type UrlParams,
 } from "./request.ts";
 import { Route } from "./route.ts";
-import { watchRoute } from "./route-revision.ts";
+import { watchRoute } from "./watch-route.ts";
 
 type RouteMatch<T extends AppContext> = {
   route: Route<T>;

@@ -6,8 +6,9 @@ import {
   it,
   vi,
 } from "vite-plus/test";
-import { App } from "../app.ts";
+import { App, type AppContext } from "../app.ts";
 import { NotFoundException } from "./exceptions/not-found-exception.ts";
+import type { Route } from "./route.ts";
 
 function app() {
   const app = new App();
@@ -130,6 +131,39 @@ describe("Router", () => {
       const post = await handle(request("/HELLO", "POST"));
       expect(post.status).toBe(405);
       expect(post.headers.get("allow")).toBe("GET, HEAD");
+    });
+
+    it("keeps the path and method of a route plain properties", () => {
+      const handler = () => new Response();
+      const route = new App().get("/users", handler);
+
+      expect(Object.keys(route)).toEqual([
+        "path",
+        "method",
+        "handler",
+        "chain",
+      ]);
+      expect(Object.assign({}, route).path.pathname).toBe("/users");
+      expect(new Proxy(route, {}).path.pathname).toBe("/users");
+      // Type-checks only while `Route` has no private members.
+      const shaped: Route<AppContext> = {
+        path: new URLPattern({ pathname: "/shaped" }),
+        method: "GET",
+        handler,
+        chain: [],
+        middleware: () => shaped,
+        use: () => shaped,
+      };
+      expect(shaped.path.pathname).toBe("/shaped");
+    });
+
+    it("follows a changed method", async () => {
+      const app = new App();
+      const route = app.get("/users", () => new Response("users"));
+      expect((await app.fetch(request("/users"))).status).toBe(200);
+      route.method = "POST";
+      expect((await app.fetch(request("/users"))).status).toBe(405);
+      expect((await app.fetch(request("/users", "POST"))).status).toBe(200);
     });
 
     it("does not rebuild another app's index when routes change", async () => {
