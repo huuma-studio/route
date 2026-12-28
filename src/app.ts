@@ -9,6 +9,7 @@ import type {
 import { type Route, RouteGroup } from "./http/route.ts";
 import type { Middleware } from "./middleware/middleware.ts";
 import { platformArguments } from "./http/platform.ts";
+import { formatError } from "./utils/format-error.ts";
 import { error } from "./utils/logger.ts";
 import { setEnv } from "./utils/read-env.ts";
 import {
@@ -116,12 +117,7 @@ export class App<T extends AppContext = any> {
     // Observe failures even when init() is called before the first request,
     // but keep #ready rejected so no request can use partial initialization.
     void this.#ready.catch((reason: unknown) => {
-      error(
-        "APPLICATION INIT",
-        reason instanceof Error
-          ? (reason.stack ?? reason.message)
-          : String(reason),
-      );
+      error("APPLICATION INIT", formatError(reason));
     });
     return this.handle;
   }
